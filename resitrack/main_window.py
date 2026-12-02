@@ -1567,6 +1567,7 @@ class MainWindow(QMainWindow):
         self._single_worker: TrackWorker | None = None
         self._sync_worker: ShopeeSyncWorker | None = None
         self._active_workers: set = set()
+        self._pending_track_resis: set[str] = set()
         self._auto_sync_enabled = auto_sync
 
         self.active_category_filter = ""
@@ -1586,7 +1587,7 @@ class MainWindow(QMainWindow):
 
         # Background periodic refresh timer (courier status & realtime Shopee polling)
         self.timer = QTimer(self)
-        self.timer.timeout.connect(lambda: self.track_rows(self.db.active_resis(), auto=True))
+        self.timer.timeout.connect(lambda: self.track_rows(self.db.sync_queue_resis(include_all_active=True), auto=True))
         self._shopee_sync_timer = QTimer(self)
         self._shopee_sync_timer.timeout.connect(self._auto_sync_shopee_realtime)
         self._apply_timer()
@@ -2535,6 +2536,7 @@ class MainWindow(QMainWindow):
                 break
 
         self.proxy.invalidateFilter()
+        self.table.viewport().update()
         self._update_nav_counts()
         self._update_center_empty_state()
 
@@ -2653,7 +2655,7 @@ class MainWindow(QMainWindow):
         if self._batch_worker is not None:
             return
         max_age = int(self.settings.get("auto_refresh_minutes", 60) or 60)
-        stale = self.db.stale_active_resis(max_age_minutes=max_age)
+        stale = self.db.sync_queue_resis(max_age_minutes=max_age, include_all_active=False)
         if stale:
             self.track_rows(stale, auto=True)
 
@@ -2700,7 +2702,7 @@ class MainWindow(QMainWindow):
         if self._batch_worker is not None:
             self.stop_batch()
         else:
-            self.track_rows(self.db.active_resis(), auto=False)
+            self.track_rows(self.db.sync_queue_resis(include_all_active=True), auto=False)
 
     def _refresh_batch_button_state(self):
         is_dark = self.current_theme == "dark"
@@ -2736,7 +2738,7 @@ class MainWindow(QMainWindow):
 
         self._sync_prog.setRange(0, total)
         self._sync_prog.setValue(0)
-        self._sync_lbl.setText(f"Menyinkronkan 0/{total} pesanan aktif...")
+        self._sync_lbl.setText(f"Menyinkronkan 0/{total} pesanan...")
         self._sync_banner.show()
 
         def on_prog_count(done_cnt: int, tot: int, cur_resi: str):
@@ -2752,6 +2754,17 @@ class MainWindow(QMainWindow):
             self._update_nav_counts()
             if not w.cancelled:
                 self._record_last_sync(shopee_synced=False)
+                if self._pending_track_resis:
+                    pending = list(self._pending_track_resis)
+                    self._pending_track_resis.clear()
+                    next_rows = [
+                        r for r in (self.db.get(x) for x in pending)
+                        if r is not None and not str(r["resi"] or "").startswith("ORDER-")
+                    ]
+                    if next_rows:
+                        QTimer.singleShot(250, lambda rs=next_rows: self.track_rows(rs, auto=True))
+            else:
+                self._pending_track_resis.clear()
             self.statusBar().showMessage(msg)
 
         def on_err(msg: str):
@@ -2889,6 +2902,9 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Gagal Membaca File", "File tidak dapat dibaca:\n\n" + "\n".join(file_errors))
             return
 
+        if shopee_paths and (total_new > 0 or total_upd > 0):
+            self.db.enrich_masked_by_identity()
+
         self.reload()
         prefix = f"Impor {files_ok} file selesai" if len(shopee_paths) > 1 else "Impor selesai"
         if total_new == 0 and total_upd == 0 and total_dup > 0 and not file_errors and not scalev_paths:
@@ -2912,11 +2928,17 @@ class MainWindow(QMainWindow):
         if scalev_paths:
             self._import_scalev_paths(scalev_paths)
 
-        # Auto-sync active untracked orders from changed imports seamlessly
-        if changed_resis and self._batch_worker is None:
-            to_track = [r for r in self.db.stale_active_resis(max_age_minutes=60) if r["resi"] in changed_resis]
+        # Auto-sync active & newly imported untracked orders seamlessly
+        if changed_resis:
+            to_track = [
+                r for r in self.db.sync_queue_resis(max_age_minutes=60, include_all_active=False)
+                if r["resi"] in changed_resis
+            ]
             if to_track:
-                self.track_rows(to_track, auto=True)
+                if self._batch_worker is None:
+                    self.track_rows(to_track, auto=True)
+                else:
+                    self._pending_track_resis.update(r["resi"] for r in to_track)
 
     def _import_scalev_paths(self, paths: list[str], silent: bool = False):
         clean_paths = [str(p) for p in paths if str(p).strip()]
@@ -3036,7 +3058,7 @@ class MainWindow(QMainWindow):
         self._lbl_last_sync.show()
 
     def _auto_sync_shopee_realtime(self):
-        if self._sync_worker is not None or self._batch_worker is not None:
+        if self._sync_worker is not None:
             return
         client = self._shopee()
         if not client.authorised() or not self.settings.get("shopee_auto_sync_enabled", True):
@@ -3070,7 +3092,10 @@ class MainWindow(QMainWindow):
                     if r is not None and not str(r["resi"] or "").startswith("ORDER-")
                 ]
                 if rows_to_track:
-                    self.track_rows(rows_to_track, auto=True)
+                    if self._batch_worker is None:
+                        self.track_rows(rows_to_track, auto=True)
+                    else:
+                        self._pending_track_resis.update(r["resi"] for r in rows_to_track)
 
         def on_err(msg):
             self._active_workers.discard(w)
@@ -3129,7 +3154,7 @@ class MainWindow(QMainWindow):
                 self._record_last_sync(shopee_synced=(d_to >= date.today()))
             self.reload()
             self.statusBar().showMessage(msg)
-            self.track_rows(self.db.active_resis(), auto=True)
+            self.track_rows(self.db.sync_queue_resis(include_all_active=True), auto=True)
 
         def on_err(msg):
             self._active_workers.discard(w)

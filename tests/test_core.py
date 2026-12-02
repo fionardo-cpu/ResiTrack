@@ -2503,7 +2503,7 @@ def test_scalev_import_enrichment_and_filtering():
                 "buyer_username": "fiona.men", "recipient_name": "", "recipient_phone": "",
                 "city": "", "product": "Sarung", "order_source": "shopee_api", "order_status": "SHIPPED",
             })
-            # Existing unshipped Shopee row in DB (must NOT be enriched even if Scalev CSV had no status)
+            # Existing READY_TO_SHIP & other masked Shopee rows WITH matching resi enrich directly (no extra mismatch gate)
             db.upsert({
                 "resi": "SPXNOTINDB999", "courier": "SPX", "order_sn": "261016PENDING",
                 "buyer_username": "pend_user", "order_source": "shopee_api", "order_status": "READY_TO_SHIP",
@@ -2513,13 +2513,11 @@ def test_scalev_import_enrichment_and_filtering():
                 "buyer_username": "mis_user", "recipient_name": "R****i", "recipient_phone": "******22",
                 "order_source": "csv", "order_status": "SHIPPED",
             })
-            # Drop last record from a filtered parse + test real not_found resi too
+            # Test real not_found resi (never inserted into Shopee DB)
             enrich_input = recs + [{"resi": "SPXDOESNOTEXIST", "recipient_name": "Ghost", "recipient_phone": "08999", "recipient_address": "Jl. Hantu No. 9", "shipment_status": ""}]
             st = db.enrich_from_scalev(enrich_input)
-            assert st["updated"] == 2
-            assert st["unshipped"] == 1
+            assert st["updated"] == 4
             assert st["not_found"] == 1
-            assert st["mismatch"] == 1
             assert len(db.all(True)) == 4
 
             r1 = db.get("SPXID06095438780A")
@@ -2535,11 +2533,11 @@ def test_scalev_import_enrichment_and_filtering():
             assert r2["recipient_address"] == "Jl. Darmo No. 5, Wonokromo"
             assert r2["city"] == "KOTA SURABAYA, JAWA TIMUR"  # empty Shopee API city filled from Scalev
 
-            # Unshipped & mismatch rows must remain untouched (no address leaked)
-            assert (db.get("SPXNOTINDB999")["recipient_name"] or "") == ""
-            assert (db.get("SPXNOTINDB999")["recipient_address"] or "") == ""
-            assert db.get("SPXMISMATCH01")["recipient_name"] == "R****i"
-            assert (db.get("SPXMISMATCH01")["recipient_address"] or "") == ""
+            # Resi-matched READY_TO_SHIP & previously masked rows are enriched directly without blocking
+            assert db.get("SPXNOTINDB999")["recipient_name"] == "Bukan Shopee User"
+            assert db.get("SPXNOTINDB999")["recipient_address"] == "Jl. Luar No. 3, Gubeng"
+            assert db.get("SPXMISMATCH01")["recipient_name"] == "Salah Orang"
+            assert db.get("SPXMISMATCH01")["recipient_address"] == "Jl. Salah No. 4, Tebet"
 
             # Subsequent API '****' and Excel masked re-import must NOT overwrite enriched Scalev PII/address
             db.upsert({
@@ -2598,7 +2596,7 @@ def test_scalev_import_enrichment_and_filtering():
                 insp.set_rows([legacy_row])
                 assert insp._lbl_city.text() == "KOTA BEKASI, JAWA BARAT"
                 assert insp._lbl_address.text() == "Komp. Perumahan BJV 3 Blok D-10 Jl. Bintara Jaya VIII Bekasi, Bekasi Barat"
-                insp.set_rows([dict(db.get("SPXMISMATCH01"))])
+                insp.set_rows([{**dict(r2), "recipient_address": ""}])
                 assert insp._k_address.isHidden()
                 assert insp._lbl_address.isHidden()
             finally:
@@ -2676,7 +2674,7 @@ def test_scalev_import_enrichment_and_filtering():
             assert db_dup_chk.get("SPXID_LOCK")["recipient_phone"] == "085366468810"
 
             # Two-stage Order Export CSV (with store_name, shipment_receipt, customer_*, destination_*)
-            # populates missing recipient_address on already-unmasked rows, while rejecting mismatch
+            # fills empty recipient_address directly on resi match without overwriting already-unmasked name/phone
             order_export_csv = tmp / "scalev_order_export.csv"
             order_export_csv.write_text(
                 "order_id,store_name,handler_name,utm_source,is_repeat,shipment_receipt,customer_name,customer_phone,customer_address,destination_subdistrict,destination_city,destination_province,destination_postal_code,shipment_status\n"
@@ -2694,10 +2692,10 @@ def test_scalev_import_enrichment_and_filtering():
                 "order_source": "csv", "order_status": "SHIPPED",
             })
             st_exp = db_dup_chk.enrich_from_scalev(exp_recs)
-            assert st_exp["updated"] == 1
-            assert st_exp["mismatch"] == 1
+            assert st_exp["updated"] == 2
             assert db_dup_chk.get("SPXID_LOCK")["recipient_address"] == "Jl. Sudirman No. 88, Tampan"
-            assert (db_dup_chk.get("SPXID_LOCK2")["recipient_address"] or "") == ""
+            assert db_dup_chk.get("SPXID_LOCK2")["recipient_name"] == "Nur Hidayat"
+            assert db_dup_chk.get("SPXID_LOCK2")["recipient_address"] == "Jl. Palsu No. 1, Tampan"
         finally:
             db_dup_chk.close()
         db_path = tmp / "mw_scalev.db"
@@ -3016,7 +3014,7 @@ def test_canceled_and_replaced_resi_identity_fallback_enrichment():
             })
 
             st = db_e2e.enrich_from_scalev(recs, fallback_candidates=fb_pool)
-            assert st["fallback_updated"] == 3  # ORDER-... + SHPE... + SPX_MASK_SIB
+            assert st["fallback_updated"] == 4  # ALL statuses incl. ORDER-..., SHPE..., ST_PENDING & SPX_MASK_SIB
             assert len(db_e2e.all(True)) == 5  # Ghost Buyer NEVER inserted
 
             r_dodo = db_e2e.get("ORDER-261108RN61G2QE")
@@ -3029,7 +3027,7 @@ def test_canceled_and_replaced_resi_identity_fallback_enrichment():
             assert r_nur["recipient_phone"] == "085263757855"
             assert r_nur["recipient_address"] == "Jl. Riau No. 9, Tampan"
 
-            assert db_e2e.get("SPX_PEND_1")["recipient_name"] == "N******t"  # ST_PENDING protected
+            assert db_e2e.get("SPX_PEND_1")["recipient_name"] == "Nur Hidayat"  # ALL statuses unmasked cleanly
             assert db_e2e.get("SPX_MASK_SIB")["recipient_name"] == "Herman Iskandar"
         finally:
             db_e2e.close()
@@ -3059,6 +3057,113 @@ def test_canceled_and_replaced_resi_identity_fallback_enrichment():
             assert healed["recipient_phone"] == "085188949116"
         finally:
             db_m2.close()
+
+
+def test_realtime_untracked_finished_sync_queue_and_no_click_needed():
+    from PySide6.QtWidgets import QApplication
+    import resitrack.config as cfg
+    import resitrack.db as db_mod
+    import resitrack.main_window as mw_mod
+    from resitrack.models import (
+        ST_COMPLETED,
+        ST_TRANSIT,
+        TrackEvent,
+        TrackResult,
+        format_street_address,
+    )
+
+    # 1. format_street_address strips un-comma'd trailing Kabupaten/Kota matching Tujuan
+    assert format_street_address("Kec turikale Kabupaten maros", "KAB. MAROS, SULAWESI SELATAN") == "Kec turikale"
+
+    # 2. DB.untracked_finished_resis() & sync_queue_resis() put active first + never-checked Selesai/Canceled behind
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        db_path = tmp / "sync_queue.db"
+        settings_path = tmp / "settings.json"
+        settings_path.write_text('{"theme": "light", "inspector_open": false}', encoding="utf-8")
+
+        db = db_mod.DB(db_path)
+        try:
+            db.upsert({
+                "resi": "SPX_ACT_1", "courier": "SPX", "order_sn": "261129ACT1",
+                "buyer_username": "b_act", "order_date": "2026-11-29 10:00", "order_status": "SHIPPED",
+            })
+            db.upsert({
+                "resi": "SPX_DONE_UNTRK", "courier": "SPX", "order_sn": "261107DONE1",
+                "buyer_username": "b_done1", "order_date": "2026-11-07 18:00", "order_status": "COMPLETED",
+            })
+            db.upsert({
+                "resi": "SPX_CANC_RESI", "courier": "SPX", "order_sn": "261107CANC1",
+                "buyer_username": "b_canc1", "order_date": "2026-11-07 17:00", "order_status": "CANCELLED",
+            })
+            db.upsert({
+                "resi": "ORDER-261107PH1", "courier": "SPX", "order_sn": "261107PH1",
+                "buyer_username": "b_ph", "order_date": "2026-11-07 16:00", "order_status": "CANCELLED",
+            })
+
+            untrk = [r["resi"] for r in db.untracked_finished_resis()]
+            assert untrk == ["SPX_DONE_UNTRK", "SPX_CANC_RESI"]  # excludes SPX_ACT_1 & ORDER-...
+
+            q_ids = [r["resi"] for r in db.sync_queue_resis(include_all_active=True)]
+            assert q_ids == ["SPX_ACT_1", "SPX_DONE_UNTRK", "SPX_CANC_RESI"]
+
+            # Once tracked, SPX_DONE_UNTRK is no longer queued in untracked_finished_resis
+            db.save_tracking(
+                "SPX_DONE_UNTRK",
+                TrackResult(
+                    resi="SPX_DONE_UNTRK",
+                    courier="SPX",
+                    status=ST_COMPLETED,
+                    last_event="Pesanan tiba di alamat tujuan.",
+                    last_time="2026-11-11 18:47",
+                    source="Shopee Open API",
+                    events=[TrackEvent("2026-11-11 18:47", "Pesanan tiba di alamat tujuan.", "Maros")],
+                ),
+            )
+            assert [r["resi"] for r in db.untracked_finished_resis()] == ["SPX_CANC_RESI"]
+        finally:
+            db.close()
+
+        # 3. MainWindow.refresh_one() updates model's COL["event"] text & ROW_DATA_ROLE live without needing a click
+        old_cfg_db, old_cfg_set = cfg.DB_PATH, cfg.SETTINGS_PATH
+        old_load, old_save = mw_mod.load_settings, mw_mod.save_settings
+        try:
+            cfg.DB_PATH = db_path
+            cfg.SETTINGS_PATH = settings_path
+            mw_mod.load_settings = lambda: dict(cfg.DEFAULTS, auto_refresh_minutes=0)
+            mw_mod.save_settings = lambda s: None
+
+            _app = QApplication.instance() or QApplication([])
+            win = mw_mod.MainWindow(auto_sync=False)
+            try:
+                assert win.db.get("SPX_ACT_1")["last_event"] == ""
+                win.db.save_tracking(
+                    "SPX_ACT_1",
+                    TrackResult(
+                        resi="SPX_ACT_1",
+                        courier="SPX",
+                        status=ST_TRANSIT,
+                        last_event="Paket diproses di Gudang Transit",
+                        last_time="2026-12-02 17:10",
+                        source="Shopee Open API",
+                        events=[TrackEvent("2026-12-02 17:10", "Paket diproses di Gudang Transit", "Jakarta")],
+                    ),
+                )
+                win.refresh_one("SPX_ACT_1")
+                for i in range(win.model.rowCount()):
+                    if win.model.item(i, 0).data(mw_mod.Qt.UserRole) == "SPX_ACT_1":
+                        assert win.model.item(i, mw_mod.COL["event"]).text() == "Paket diproses di Gudang Transit"
+                        rd = win.model.item(i, 0).data(mw_mod.ROW_DATA_ROLE)
+                        assert rd["last_event"] == "Paket diproses di Gudang Transit"
+                        break
+                else:
+                    raise AssertionError("SPX_ACT_1 row not found in model")
+            finally:
+                win.close()
+                win.db.close()
+        finally:
+            cfg.DB_PATH, cfg.SETTINGS_PATH = old_cfg_db, old_cfg_set
+            mw_mod.load_settings, mw_mod.save_settings = old_load, old_save
 
 
 if __name__ == "__main__":

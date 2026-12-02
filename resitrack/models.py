@@ -930,6 +930,21 @@ def format_street_address(address: str, city_region: str = "") -> str:
             continue
         break
 
+    if not removed_city and city_norms_bare and segs:
+        last_seg = segs[-1]
+        for bare in city_norms_bare:
+            if not bare:
+                continue
+            pattern = (
+                r"(?:[\s,]+(?:kabupaten|kab\.?|kota(?:\s+adm(?:inistrasi)?)?)\s+"
+                + re.escape(bare)
+                + r")(?:\s+\d{5})?\s*$"
+            )
+            stripped = re.sub(pattern, "", last_seg, flags=re.IGNORECASE).strip(" ,")
+            if stripped and stripped != last_seg:
+                segs[-1] = stripped
+                break
+
     return ", ".join(segs)
 
 

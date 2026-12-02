@@ -102,7 +102,9 @@ class TrackWorker(QRunnable):
 
         use_shopee = (self.shopee is not None and self.shopee.authorised()
                       and self.settings.get("shopee_use_tracking_api", True))
-        workers = 1 if total == 1 else min(4, total)
+        if use_shopee:
+            pace = min(pace, 0.15)
+        workers = 1 if total == 1 else min(6 if use_shopee else 4, total)
 
         with ThreadPoolExecutor(max_workers=workers) as ex:
             futures = [ex.submit(self._track_one, row, total, pace, use_shopee) for row in self.rows]

@@ -29,7 +29,6 @@ from .models import (
     resolve_overall_status,
     row_lifecycle,
     scalev_identity_fallback_match,
-    scalev_matches_masked,
 )
 
 SCHEMA = """
@@ -670,6 +669,31 @@ class DB:
                 stale.append(r)
         return stale
 
+    def untracked_finished_resis(self) -> list[sqlite3.Row]:
+        """Return finalized/delivered/canceled shipments with real resis that have never been tracked yet."""
+        active_set = {r["resi"] for r in self.active_resis()}
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM shipments WHERE archived=0 AND resi NOT LIKE 'ORDER-%' "
+                "AND TRIM(last_checked)='' AND TRIM(last_event)='' "
+                "ORDER BY CASE WHEN TRIM(order_date) != '' THEN order_date ELSE created_at END DESC, "
+                "created_at DESC, id DESC"
+            ).fetchall()
+        return [r for r in rows if r["resi"] not in active_set]
+
+    def sync_queue_resis(
+        self, max_age_minutes: int = 60, include_all_active: bool = False
+    ) -> list[sqlite3.Row]:
+        """Return active orders first, followed by never-checked finalized/canceled orders with real resis."""
+        primary = (
+            self.active_resis()
+            if include_all_active
+            else self.stale_active_resis(max_age_minutes=max_age_minutes)
+        )
+        seen = {r["resi"] for r in primary}
+        backfill = [r for r in self.untracked_finished_resis() if r["resi"] not in seen]
+        return list(primary) + backfill
+
     def archived_count(self) -> int:
         with self._lock:
             row = self.conn.execute("SELECT COUNT(*) as cnt FROM shipments WHERE archived=1").fetchone()
@@ -726,9 +750,6 @@ class DB:
             "SELECT * FROM shipments WHERE recipient_name LIKE '%*%' OR recipient_phone LIKE '%*%'"
         ).fetchall()
         for row in masked_rows:
-            row_st = (row["status"] or "").strip()
-            if row_st == ST_PENDING:
-                continue
             ex_name = (row["recipient_name"] or "").strip()
             ex_phone = (row["recipient_phone"] or "").strip()
             ex_addr = (row["recipient_address"] or "").strip()
@@ -827,13 +848,7 @@ class DB:
                     continue
 
                 row_resi = str(row["resi"] or "").strip()
-                row_st = (row["status"] or "").strip()
-                ord_rank = _order_status_rank(row["order_status"] or "")
-                if (
-                    row_resi.startswith("ORDER-")
-                    or row_st == ST_PENDING
-                    or (ord_rank <= 2 and row_st in (ST_PENDING, ST_UNKNOWN, ST_ERROR))
-                ):
+                if row_resi.startswith("ORDER-"):
                     stats["unshipped"] += 1
                     continue
 
@@ -841,22 +856,6 @@ class DB:
                 ex_phone = (row["recipient_phone"] or "").strip()
                 ex_addr = (row["recipient_address"] or "").strip()
                 ex_city = (row["city"] or "").strip()
-                has_existing_name = bool(ex_name and not is_masked_blank(ex_name))
-                has_existing_phone = bool(ex_phone and not is_masked_blank(ex_phone))
-
-                name_ok, phone_ok = scalev_matches_masked(in_name, in_phone, ex_name, ex_phone)
-                conflict = False
-                if has_existing_name and has_existing_phone:
-                    conflict = (not name_ok) and (not phone_ok)
-                elif has_existing_name:
-                    conflict = not name_ok
-                elif has_existing_phone:
-                    conflict = not phone_ok
-
-                if conflict:
-                    stats["mismatch"] += 1
-                    stats["mismatch_resis"].append(row_resi)
-                    continue
 
                 changes: dict[str, str] = {}
                 for col, in_val, ex_val in (
