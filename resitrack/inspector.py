@@ -39,6 +39,7 @@ from .models import (
     effective_status,
     format_date_short,
     format_idr,
+    format_street_address,
     is_masked_blank,
     payment_details_dict,
     payment_short_label,
@@ -824,18 +825,20 @@ class InspectorPanel(QWidget):
         else:
             self._lbl_recipient.setText("-")
 
+        raw_city = (r.get("city") or "").strip()
+        disp_city = "" if is_masked_blank(raw_city) else raw_city
         raw_addr = (r.get("recipient_address") or "").strip()
         if is_masked_blank(raw_addr):
             raw_addr = ""
-        self._k_address.setVisible(bool(raw_addr))
-        self._lbl_address.setVisible(bool(raw_addr))
-        self._lbl_address.setText(raw_addr or "-")
+        disp_addr = format_street_address(raw_addr, disp_city) if raw_addr else ""
+        self._k_address.setVisible(bool(disp_addr))
+        self._lbl_address.setVisible(bool(disp_addr))
+        self._lbl_address.setText(disp_addr or "-")
 
-        raw_city = (r.get("city") or "").strip()
-        if is_masked_blank(raw_city):
-            self._lbl_city.setText("Disensor Shopee API" if (is_api and not raw_addr) else "-")
+        if not disp_city:
+            self._lbl_city.setText("Disensor Shopee API" if (is_api and not disp_addr) else "-")
         else:
-            self._lbl_city.setText(raw_city)
+            self._lbl_city.setText(disp_city)
         self._lbl_product.setText(r.get("product") or "-")
 
         c_by = (r.get("cancel_by") or "").strip()

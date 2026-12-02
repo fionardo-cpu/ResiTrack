@@ -24,9 +24,9 @@ import requests
 
 from .couriers import detect_courier, normalize_resi
 from .models import (OUT_FOR_DELIVERY_KEYWORDS, ST_DELIVERED, ST_FAILED, ST_OUT, ST_PENDING, ST_RETURNED,
-                     ST_TRANSIT, TrackEvent, TrackingError, TrackResult, infer_date_from_order_sn,
-                     is_delivered_event, is_masked_blank, is_redelivery_event, is_rts_event,
-                     merge_products, parse_idr)
+                     ST_TRANSIT, TrackEvent, TrackingError, TrackResult, format_street_address,
+                     infer_date_from_order_sn, is_delivered_event, is_masked_blank, is_redelivery_event,
+                     is_rts_event, merge_products, parse_idr)
 
 HOST_LIVE = "https://partner.shopeemobile.com"
 HOST_TEST = "https://partner.test-stable.shopeemobile.com"
@@ -339,8 +339,6 @@ class ShopeeClient:
             addr = o.get("recipient_address") or {}
             rec_name = "" if is_masked_blank(addr.get("name", "")) else (addr.get("name") or "").strip()
             rec_phone = "" if is_masked_blank(addr.get("phone", "")) else (addr.get("phone") or "").strip()
-            raw_addr = (addr.get("full_address") or "").strip()
-            rec_addr = "" if is_masked_blank(raw_addr) else raw_addr
             raw_city = (addr.get("city") or "").strip()
             raw_state = (addr.get("state") or "").strip()
             if is_masked_blank(raw_city):
@@ -348,6 +346,8 @@ class ShopeeClient:
             if is_masked_blank(raw_state):
                 raw_state = ""
             city_val = f"{raw_city}, {raw_state}" if (raw_city and raw_state and raw_state.lower() not in raw_city.lower()) else (raw_city or raw_state)
+            raw_addr = (addr.get("full_address") or "").strip()
+            rec_addr = "" if is_masked_blank(raw_addr) else format_street_address(raw_addr, city_val)
 
             items = ""
             item_sub = 0

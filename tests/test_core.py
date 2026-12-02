@@ -2486,7 +2486,7 @@ def test_scalev_import_enrichment_and_filtering():
             "SPXMISMATCH01",
         ]
         assert recs[0]["recipient_phone"] == "085366468810"
-        assert recs[0]["recipient_address"] == "Jl. Merdeka No. 12, Balikpapan Kota, KOTA BALIKPAPAN, KALIMANTAN TIMUR 76111"
+        assert recs[0]["recipient_address"] == "Jl. Merdeka No. 12, Balikpapan Kota"
         assert recs[0]["city"] == "KOTA BALIKPAPAN, KALIMANTAN TIMUR"
         assert len(warns) == 2
 
@@ -2525,14 +2525,14 @@ def test_scalev_import_enrichment_and_filtering():
             r1 = db.get("SPXID06095438780A")
             assert r1["recipient_name"] == "Mama Dea Jihan"
             assert r1["recipient_phone"] == "085366468810"
-            assert r1["recipient_address"] == "Jl. Merdeka No. 12, Balikpapan Kota, KOTA BALIKPAPAN, KALIMANTAN TIMUR 76111"
+            assert r1["recipient_address"] == "Jl. Merdeka No. 12, Balikpapan Kota"
             assert r1["buyer_username"] == "4zi99dswng"
             assert r1["city"] == "KOTA BALIKPAPAN"  # existing Shopee city is preserved
 
             r2 = db.get("SPXID06215606243A")
             assert r2["recipient_name"] == "Cahyo Dwi Susanto"
             assert r2["recipient_phone"] == "085101852750"
-            assert r2["recipient_address"] == "Jl. Darmo No. 5, Wonokromo, KOTA SURABAYA, JAWA TIMUR 60241"
+            assert r2["recipient_address"] == "Jl. Darmo No. 5, Wonokromo"
             assert r2["city"] == "KOTA SURABAYA, JAWA TIMUR"  # empty Shopee API city filled from Scalev
 
             # Unshipped & mismatch rows must remain untouched (no address leaked)
@@ -2554,9 +2554,33 @@ def test_scalev_import_enrichment_and_filtering():
             })
             assert db.get("SPXID06095438780A")["recipient_name"] == "Mama Dea Jihan"
             assert db.get("SPXID06095438780A")["recipient_phone"] == "085366468810"
-            assert db.get("SPXID06095438780A")["recipient_address"] == "Jl. Merdeka No. 12, Balikpapan Kota, KOTA BALIKPAPAN, KALIMANTAN TIMUR 76111"
+            assert db.get("SPXID06095438780A")["recipient_address"] == "Jl. Merdeka No. 12, Balikpapan Kota"
 
-            # Verify InspectorPanel shows Alamat when populated and hides when empty
+            # Verify format_street_address strips duplicate city/province/postal code cleanly
+            from resitrack.models import format_street_address
+            assert (
+                format_street_address(
+                    "Komp. Perumahan BJV 3 Blok D-10 Jl. Bintara Jaya VIII Bekasi, Bekasi Barat, Kota Bekasi, Jawa Barat",
+                    "KOTA BEKASI, JAWA BARAT",
+                )
+                == "Komp. Perumahan BJV 3 Blok D-10 Jl. Bintara Jaya VIII Bekasi, Bekasi Barat"
+            )
+            assert (
+                format_street_address(
+                    "Perum Griya, Cibinong, Kabupaten Bogor, Jawa Barat 16914",
+                    "KAB. BOGOR, JAWA BARAT",
+                )
+                == "Perum Griya, Cibinong"
+            )
+            assert (
+                format_street_address(
+                    "Jl. Gatot Subroto, Cilacap, Kab. Cilacap, Jawa Tengah",
+                    "KAB. CILACAP, JAWA TENGAH",
+                )
+                == "Jl. Gatot Subroto, Cilacap"
+            )
+
+            # Verify InspectorPanel shows Alamat trimmed up to kecamatan (even for legacy stored rows) and hides when empty
             from resitrack.inspector import InspectorPanel
             _app = QApplication.instance() or QApplication([])
             insp = InspectorPanel()
@@ -2564,8 +2588,16 @@ def test_scalev_import_enrichment_and_filtering():
                 insp.set_rows([dict(r2)])
                 assert not insp._k_address.isHidden()
                 assert not insp._lbl_address.isHidden()
-                assert "Jl. Darmo No. 5" in insp._lbl_address.text()
+                assert insp._lbl_address.text() == "Jl. Darmo No. 5, Wonokromo"
                 assert insp._lbl_city.text() == "KOTA SURABAYA, JAWA TIMUR"
+                legacy_row = {
+                    **dict(r2),
+                    "city": "KOTA BEKASI, JAWA BARAT",
+                    "recipient_address": "Komp. Perumahan BJV 3 Blok D-10 Jl. Bintara Jaya VIII Bekasi, Bekasi Barat, Kota Bekasi, Jawa Barat",
+                }
+                insp.set_rows([legacy_row])
+                assert insp._lbl_city.text() == "KOTA BEKASI, JAWA BARAT"
+                assert insp._lbl_address.text() == "Komp. Perumahan BJV 3 Blok D-10 Jl. Bintara Jaya VIII Bekasi, Bekasi Barat"
                 insp.set_rows([dict(db.get("SPXMISMATCH01"))])
                 assert insp._k_address.isHidden()
                 assert insp._lbl_address.isHidden()
@@ -2664,7 +2696,7 @@ def test_scalev_import_enrichment_and_filtering():
             st_exp = db_dup_chk.enrich_from_scalev(exp_recs)
             assert st_exp["updated"] == 1
             assert st_exp["mismatch"] == 1
-            assert db_dup_chk.get("SPXID_LOCK")["recipient_address"] == "Jl. Sudirman No. 88, Tampan, KOTA PEKANBARU, RIAU 28293"
+            assert db_dup_chk.get("SPXID_LOCK")["recipient_address"] == "Jl. Sudirman No. 88, Tampan"
             assert (db_dup_chk.get("SPXID_LOCK2")["recipient_address"] or "") == ""
         finally:
             db_dup_chk.close()

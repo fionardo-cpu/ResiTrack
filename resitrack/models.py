@@ -793,6 +793,91 @@ def is_masked_blank(val: str) -> bool:
     return not any(ch.isalnum() for ch in s)
 
 
+def _norm_area_token(s: str) -> str:
+    """Normalize Indonesian administrative region names for comparison."""
+    txt = re.sub(r"\s*\b\d{5}\b\s*$", "", str(s or "").strip())
+    txt = re.sub(r"[.\s]+", " ", txt.lower()).strip()
+    txt = re.sub(r"^kabupaten\s+", "kab ", txt)
+    txt = re.sub(r"^kota\s+adm(?:inistrasi)?\s+", "kota ", txt)
+    txt = re.sub(r"^daerah khusus ibukota\s+", "dki ", txt)
+    txt = re.sub(r"^daerah istimewa\s+", "di ", txt)
+    return re.sub(r"\s+", " ", txt).strip()
+
+
+def format_street_address(address: str, city_region: str = "") -> str:
+    """Return street address trimmed up to kecamatan when city/province already appear in Tujuan."""
+    clean = re.sub(r"\s+", " ", str(address or "")).strip().rstrip(",").strip()
+    if is_masked_blank(clean):
+        return ""
+    if is_masked_blank(city_region):
+        return clean
+
+    region_parts = [p.strip() for p in str(city_region).split(",") if p.strip()]
+    if not region_parts:
+        return clean
+
+    prov_norms: set[str] = set()
+    city_norms_full: set[str] = set()
+    city_norms_bare: set[str] = set()
+    combo_norms: set[str] = set()
+
+    def _add_city(raw_city: str) -> None:
+        nc = _norm_area_token(raw_city)
+        if not nc:
+            return
+        city_norms_full.add(nc)
+        bare = re.sub(r"^(?:kota|kab)\s+", "", nc).strip()
+        if bare:
+            city_norms_bare.add(bare)
+
+    def _add_prov(raw_prov: str) -> None:
+        np_ = _norm_area_token(raw_prov)
+        if not np_:
+            return
+        prov_norms.add(np_)
+        bare_p = re.sub(r"^(?:dki|di)\s+", "", np_).strip()
+        if bare_p:
+            prov_norms.add(bare_p)
+
+    if len(region_parts) >= 2:
+        _add_city(region_parts[0])
+        _add_prov(region_parts[-1])
+        for c in set(city_norms_full | city_norms_bare):
+            for p in set(prov_norms):
+                combo_norms.add(f"{c} {p}")
+    else:
+        _add_city(region_parts[0])
+
+    segs = [s.strip() for s in clean.split(",") if s.strip()]
+    removed_city = False
+    removed_prov = False
+    while len(segs) > 1:
+        tail = segs[-1]
+        if re.fullmatch(r"\d{5}", tail) or tail.lower() in ("indonesia", "id"):
+            segs.pop()
+            continue
+        nt = _norm_area_token(tail)
+        if not nt:
+            segs.pop()
+            continue
+        if not removed_prov and nt in prov_norms:
+            segs.pop()
+            removed_prov = True
+            continue
+        if not removed_city and (nt in city_norms_full or nt in city_norms_bare):
+            segs.pop()
+            removed_city = True
+            continue
+        if (not removed_city or not removed_prov) and nt in combo_norms:
+            segs.pop()
+            removed_city = True
+            removed_prov = True
+            continue
+        break
+
+    return ", ".join(segs)
+
+
 def scalev_matches_masked(
     full_name: str,
     full_phone: str,

@@ -13,7 +13,13 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 from .couriers import detect_courier, normalize_resi
-from .models import infer_date_from_order_sn, merge_products, parse_date_str, parse_idr
+from .models import (
+    format_street_address,
+    infer_date_from_order_sn,
+    merge_products,
+    parse_date_str,
+    parse_idr,
+)
 
 # Header name mappings (case-insensitive, priority order within each list)
 ALIASES: dict[str, list[str]] = {
@@ -761,7 +767,7 @@ def _compose_scalev_address(
     province: str,
     postal_code: str,
 ) -> tuple[str, str]:
-    """Compose (full_address, city_region) cleanly without duplicating overlapping area tokens."""
+    """Compose (street_address_up_to_kecamatan, city_region) without duplicating city/province."""
     def _clean(val: str) -> str:
         s = re.sub(r"\s+", " ", str(val or "")).strip()
         return "" if s.upper() in ("", "-", "NONE", "NULL", "NAN") else s
@@ -770,7 +776,6 @@ def _compose_scalev_address(
     c_sub = _clean(subdistrict)
     c_city = _clean(city)
     c_prov = _clean(province)
-    c_zip = _clean(postal_code)
 
     city_region = (
         f"{c_city}, {c_prov}"
@@ -778,21 +783,16 @@ def _compose_scalev_address(
         else (c_city or c_prov)
     )
 
-    if not (c_addr or c_sub or c_zip):
+    if not (c_addr or c_sub):
         return "", city_region
 
+    clean_addr = format_street_address(c_addr, city_region) if c_addr else ""
     parts: list[str] = []
-    if c_addr:
-        parts.append(c_addr)
-    seen_low = c_addr.lower()
-    for seg in (c_sub, c_city, c_prov):
-        if seg and seg.lower() not in seen_low:
-            parts.append(seg)
-            seen_low += " " + seg.lower()
-    full_addr = ", ".join(parts)
-    if c_zip and c_zip not in full_addr:
-        full_addr = f"{full_addr} {c_zip}".strip()
-    return full_addr, city_region
+    if clean_addr:
+        parts.append(clean_addr)
+    if c_sub and c_sub.lower() not in clean_addr.lower():
+        parts.append(c_sub)
+    return ", ".join(parts), city_region
 
 
 def _map_scalev_headers(headers: list[str]) -> dict[str, int]:
