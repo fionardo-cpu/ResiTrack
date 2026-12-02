@@ -896,6 +896,7 @@ def _parse_scalev_internal(
         "skipped_empty": 0,
     }
     by_resi: dict[str, dict] = {}
+    is_canceled_by_resi: dict[str, bool] = {}
     ordered_recs: list[dict] = []
     fb_by_cust: dict[tuple[str, str], dict] = {}
     fallback_customers: list[dict] = []
@@ -950,16 +951,8 @@ def _parse_scalev_internal(
             continue
 
         raw_status = g("shipment_status").strip()
-        if raw_status:
-            st_low = raw_status.lower()
-            is_allowed = any(tok in st_low for tok in _SCALEV_SHIPPED_ALLOW)
-            is_unshipped = any(
-                st_low == tok or re.search(rf"\b{re.escape(tok)}\b", st_low)
-                for tok in _SCALEV_UNSHIPPED_STATUSES
-            )
-            if is_unshipped and not is_allowed:
-                stats["skipped_unshipped"] += 1
-                continue
+        st_low = raw_status.lower()
+        row_canceled = any(tok in st_low for tok in ("cancel", "batal", "rejected"))
 
         if not (name or phone or full_addr or city_region):
             stats["skipped_empty"] += 1
@@ -976,23 +969,35 @@ def _parse_scalev_internal(
                 "shipment_status": raw_status,
             }
             by_resi[resi] = rec
+            is_canceled_by_resi[resi] = row_canceled
             ordered_recs.append(rec)
         else:
-            if name and not existing["recipient_name"]:
-                existing["recipient_name"] = name
-            if phone and not existing["recipient_phone"]:
-                existing["recipient_phone"] = phone
-            if full_addr and not existing["recipient_address"]:
-                existing["recipient_address"] = full_addr
-            if city_region and not existing["city"]:
-                existing["city"] = city_region
+            prev_canceled = is_canceled_by_resi.get(resi, False)
+            if prev_canceled and not row_canceled:
+                if name:
+                    existing["recipient_name"] = name
+                if phone:
+                    existing["recipient_phone"] = phone
+                if full_addr:
+                    existing["recipient_address"] = full_addr
+                if city_region:
+                    existing["city"] = city_region
+                existing["shipment_status"] = raw_status
+                is_canceled_by_resi[resi] = False
+            else:
+                if name and not existing["recipient_name"]:
+                    existing["recipient_name"] = name
+                if phone and not existing["recipient_phone"]:
+                    existing["recipient_phone"] = phone
+                if full_addr and not existing["recipient_address"]:
+                    existing["recipient_address"] = full_addr
+                if city_region and not existing["city"]:
+                    existing["city"] = city_region
 
     stats["parsed"] = len(ordered_recs)
     warnings: list[str] = []
     if stats["skipped_no_resi"]:
         warnings.append(f"{stats['skipped_no_resi']} baris Scalev tanpa nomor resi dilewati.")
-    if stats["skipped_unshipped"]:
-        warnings.append(f"{stats['skipped_unshipped']} baris Scalev berstatus belum dikirim dilewati.")
 
     return ordered_recs, fallback_customers, stats, warnings
 

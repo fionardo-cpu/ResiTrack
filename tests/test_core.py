@@ -2475,22 +2475,23 @@ def test_scalev_import_enrichment_and_filtering():
         assert importer.is_scalev_file(scalev_csv) is True
         assert importer.is_scalev_file(shopee_csv) is False
 
-        # 3. parse_scalev_file strips '#', normalizes 628->08, skips missing receipt & explicit pending status
+        # 3. parse_scalev_file strips '#', normalizes 628->08, keeps resi-bearing rows regardless of Scalev status
         recs, p_stats, warns = importer.parse_scalev_file(scalev_csv)
         assert p_stats["skipped_no_resi"] == 1
-        assert p_stats["skipped_unshipped"] == 1
+        assert p_stats["skipped_unshipped"] == 0
         assert [r["resi"] for r in recs] == [
             "SPXID06095438780A",
             "SPXID06215606243A",
+            "SPXUNSHIPPED1",
             "SPXNOTINDB999",
             "SPXMISMATCH01",
         ]
         assert recs[0]["recipient_phone"] == "085366468810"
         assert recs[0]["recipient_address"] == "Jl. Merdeka No. 12, Balikpapan Kota"
         assert recs[0]["city"] == "KOTA BALIKPAPAN, KALIMANTAN TIMUR"
-        assert len(warns) == 2
+        assert len(warns) == 1
 
-        # 4. DB.enrich_from_scalev enriches shipped rows (masked & empty API), skips unshipped/not-in-DB/mismatch
+        # 4. DB.enrich_from_scalev enriches matching Shopee rows directly (regardless of Scalev status), never inserts non-Shopee
         db = db_mod.DB(tmp / "scalev_enrich.db")
         try:
             db.upsert({
@@ -2517,7 +2518,7 @@ def test_scalev_import_enrichment_and_filtering():
             enrich_input = recs + [{"resi": "SPXDOESNOTEXIST", "recipient_name": "Ghost", "recipient_phone": "08999", "recipient_address": "Jl. Hantu No. 9", "shipment_status": ""}]
             st = db.enrich_from_scalev(enrich_input)
             assert st["updated"] == 4
-            assert st["not_found"] == 1
+            assert st["not_found"] == 2
             assert len(db.all(True)) == 4
 
             r1 = db.get("SPXID06095438780A")
@@ -2604,15 +2605,40 @@ def test_scalev_import_enrichment_and_filtering():
         finally:
             db.close()
 
-        # 5. Drag-and-drop / MainWindow._import_paths auto-routes Scalev file cleanly without adding non-Shopee rows
+        # Duplicate resi within Scalev prefers non-canceled row regardless of row order
         scalev_clean = tmp / "scalev_clean.csv"
         scalev_clean.write_text(
             "no;invoice;business_name;receipt;name;phone;courier;shipment_status;platform;external_id\n"
-            "1;INV1;MasKo;#SPXID06095438780A;Mama Dea Jihan;6285366468810;JNE;;scalev;\n"
-            "2;INV2;MasKo;#SPXID06095438780A;Mama Dea DupCanceled;6285366468810;JNE;canceled;scalev;\n"
+            "1;INV0;MasKo;#SPXID06095438780A;Mama Dea DupCanceled;6285366468810;JNE;canceled;scalev;\n"
+            "2;INV1;MasKo;#SPXID06095438780A;Mama Dea Jihan;6285366468810;JNE;;scalev;\n"
             "3;INV3;MasKo;#SPXONLYSCALEV;Tidak Ada Di Shopee;6281999999999;SPX Express;;scalev;\n",
             encoding="utf-8",
         )
+        # Regression: Scalev order_with_product row with order_status='ready' & valid shipment_receipt still enriches blank Shopee API row
+        scalev_ready_csv = tmp / "scalev_order_with_product.csv"
+        scalev_ready_csv.write_text(
+            "order_id;business_name;order_status;name;phone;address;province;city;subdistrict;postal_code;shipment_receipt\n"
+            "261201HTDRTDF;MasKo;ready;Eko Pranata;6285381846060;Kantor notaris Eko Pranata Jalan Lintas Sumatera;Sumatera Utara;Kabupaten Labuhan Batu;Bilah Hulu;;SPXID06609397256C\n",
+            encoding="utf-8",
+        )
+        ready_recs, ready_fb, ready_st, _ = importer.parse_scalev_with_fallback(scalev_ready_csv)
+        assert ready_st["parsed"] == 1
+        assert ready_recs[0]["resi"] == "SPXID06609397256C"
+        db_ready = db_mod.DB(tmp / "scalev_ready.db")
+        try:
+            db_ready.upsert({
+                "resi": "SPXID06609397256C", "courier": "SPX", "order_sn": "261201RB035HVB",
+                "buyer_username": "andreya.4", "order_source": "shopee_api", "order_status": "SHIPPED",
+            })
+            st_r = db_ready.enrich_from_scalev(ready_recs, fallback_candidates=ready_fb)
+            assert st_r["updated"] == 1
+            r_eko = db_ready.get("SPXID06609397256C")
+            assert r_eko["recipient_name"] == "Eko Pranata"
+            assert r_eko["recipient_phone"] == "085381846060"
+            assert r_eko["city"] == "Kabupaten Labuhan Batu, Sumatera Utara"
+            assert r_eko["recipient_address"] == "Kantor notaris Eko Pranata Jalan Lintas Sumatera, Bilah Hulu"
+        finally:
+            db_ready.close()
         assert scalev_matches_masked("", "0812345610", "M******n", "******10") == (False, True)
 
         # Mixed full (Scalev-enriched) + masked (Shopee) rows unify in compute_duplicate_groups,
