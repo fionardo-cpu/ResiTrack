@@ -260,6 +260,7 @@ class ScalevClient:
             raw_prov = _pick_first_str(addr_sources, ("province_name", "province", "state", "provinsi"))
             raw_zip = _pick_first_str(addr_sources, ("postal_code", "zip_code", "zipcode"))
             full_addr, city_region = _compose_scalev_address(raw_addr, raw_sub, raw_city, raw_prov, raw_zip)
+            order_ts = _parse_iso_ts(o.get("created_at") or o.get("draft_time") or o.get("last_updated_at"))
 
             if name and phone and "*" not in name and "*" not in phone:
                 dg = re.sub(r"\D", "", phone)
@@ -274,6 +275,8 @@ class ScalevClient:
                             "recipient_phone": phone,
                             "recipient_address": full_addr,
                             "city": city_region,
+                            "order_ts": order_ts,
+                            "order_timestamps": [order_ts] if order_ts > 0 else [],
                         }
                         fb_by_cust[ck] = fb_rec
                         fallback_customers.append(fb_rec)
@@ -282,6 +285,12 @@ class ScalevClient:
                             cur["recipient_address"] = full_addr
                         if city_region and not cur["city"]:
                             cur["city"] = city_region
+                        if order_ts > 0:
+                            if not cur.get("order_ts"):
+                                cur["order_ts"] = order_ts
+                            ts_list = cur.setdefault("order_timestamps", [])
+                            if order_ts not in ts_list:
+                                ts_list.append(order_ts)
 
             raw_resi = _pick_first_str(resi_sources, ("shipment_receipt", "receipt", "awb", "tracking_number"))
             resi = normalize_resi(raw_resi)
@@ -303,6 +312,8 @@ class ScalevClient:
                     "recipient_address": full_addr,
                     "city": city_region,
                     "shipment_status": raw_status,
+                    "order_ts": order_ts,
+                    "order_timestamps": [order_ts] if order_ts > 0 else [],
                 }
                 by_resi[resi] = rec
                 is_canceled_by_resi[resi] = row_canceled
@@ -319,6 +330,8 @@ class ScalevClient:
                     if city_region:
                         existing["city"] = city_region
                     existing["shipment_status"] = raw_status
+                    if order_ts > 0:
+                        existing["order_ts"] = order_ts
                     is_canceled_by_resi[resi] = False
                 else:
                     if name and not existing["recipient_name"]:
@@ -329,6 +342,12 @@ class ScalevClient:
                         existing["recipient_address"] = full_addr
                     if city_region and not existing["city"]:
                         existing["city"] = city_region
+                    if order_ts > 0 and not existing.get("order_ts"):
+                        existing["order_ts"] = order_ts
+                if order_ts > 0:
+                    ts_list = existing.setdefault("order_timestamps", [])
+                    if order_ts not in ts_list:
+                        ts_list.append(order_ts)
 
         return ordered_recs, fallback_customers
 

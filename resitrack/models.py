@@ -1038,6 +1038,45 @@ def scalev_identity_fallback_match(
     return True
 
 
+def scalev_same_window_identity_match(
+    full_name: str,
+    existing_name: str,
+    cand_city: str,
+    existing_city: str,
+    cand_ts: int,
+    existing_ts: int,
+    max_delta_seconds: int = 48 * 3600,
+) -> bool:
+    """Guarded Layer-3 matcher for canceled/re-ordered rows where phone digits differ between
+    Shopee and Scalev: requires masked name with exact first+last letters, star-length guard,
+    non-empty matching city/kabupaten, and order timestamps within +/-48 hours.
+    """
+    en = (existing_name or "").strip()
+    if is_masked_blank(en) or "*" not in en:
+        return False
+    fn = re.sub(r"\s+", " ", str(full_name or "")).strip()
+    if not fn or "*" in fn or len(fn) < 2:
+        return False
+    if is_masked_blank(cand_city) or is_masked_blank(existing_city):
+        return False
+    if not city_matches(cand_city, existing_city):
+        return False
+    if cand_ts <= 0 or existing_ts <= 0:
+        return False
+    if abs(int(cand_ts) - int(existing_ts)) > max_delta_seconds:
+        return False
+
+    name_ok, _ = scalev_matches_masked(fn, "0800000000", en, "******00")
+    if not name_ok:
+        return False
+    stars = en.count("*")
+    if 1 <= stars <= 5 and len(fn) != len(en):
+        return False
+    if stars >= 6 and len(fn) < len(en):
+        return False
+    return True
+
+
 def recipient_dup_key(row: dict) -> str:
     """Normalized key for detecting orders sharing the same recipient name & phone (with city guard for masked PII)."""
     raw_name = (row.get("recipient_name") or "").strip()

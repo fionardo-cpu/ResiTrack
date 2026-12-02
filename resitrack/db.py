@@ -28,7 +28,9 @@ from .models import (
     merge_products,
     resolve_overall_status,
     row_lifecycle,
+    row_order_timestamp,
     scalev_identity_fallback_match,
+    scalev_same_window_identity_match,
 )
 
 SCHEMA = """
@@ -703,7 +705,31 @@ class DB:
         self, extra_candidates: list[dict] | None = None
     ) -> dict[str, Any]:
         """Unmask remaining masked rows without a resi link using strict unique identity matching."""
-        pool: dict[tuple[str, str], dict[str, str]] = {}
+        def _str_ts_to_epoch(ts_str: str) -> int:
+            s = (ts_str or "").strip()
+            if not s:
+                return 0
+            for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+                try:
+                    return int(datetime.strptime(s[: len(fmt) + 2 if fmt == "%Y-%m-%d %H:%M" else len(s)], fmt).timestamp())
+                except ValueError:
+                    continue
+            return 0
+
+        pool: dict[tuple[str, str], dict[str, Any]] = {}
+
+        def _extract_timestamps(rec: dict) -> set[int]:
+            ts_set: set[int] = set()
+            raw_ot = rec.get("order_ts")
+            if isinstance(raw_ot, (int, float)) and raw_ot > 0:
+                ts_set.add(int(raw_ot))
+            for item in rec.get("order_timestamps") or ():
+                if isinstance(item, (int, float)) and item > 0:
+                    ts_set.add(int(item))
+            ep = _str_ts_to_epoch(row_order_timestamp(rec))
+            if ep > 0:
+                ts_set.add(ep)
+            return ts_set
 
         def _add_candidate(rec: dict) -> None:
             rn = re.sub(r"\s+", " ", str(rec.get("recipient_name") or "")).strip()
@@ -717,6 +743,7 @@ class DB:
                 dg = "0" + dg[2:]
             if len(dg) < 2:
                 return
+            ts_set = _extract_timestamps(rec)
             key = (rn.lower(), dg)
             cur = pool.get(key)
             if cur is None:
@@ -725,15 +752,18 @@ class DB:
                     "recipient_phone": dg or rp,
                     "recipient_address": "" if is_masked_blank(ra) else ra,
                     "city": "" if is_masked_blank(rc) else rc,
+                    "timestamps": set(ts_set),
                 }
             else:
                 if ra and not is_masked_blank(ra) and not cur["recipient_address"]:
                     cur["recipient_address"] = ra
                 if rc and not is_masked_blank(rc) and not cur["city"]:
                     cur["city"] = rc
+                if ts_set:
+                    cur["timestamps"].update(ts_set)
 
         unmasked_rows = self.conn.execute(
-            "SELECT recipient_name, recipient_phone, recipient_address, city FROM shipments "
+            "SELECT recipient_name, recipient_phone, recipient_address, city, order_date, created_at FROM shipments "
             "WHERE TRIM(recipient_name) != '' AND recipient_name NOT LIKE '%*%' "
             "AND TRIM(recipient_phone) != '' AND recipient_phone NOT LIKE '%*%'"
         ).fetchall()
@@ -757,7 +787,7 @@ class DB:
             if is_masked_blank(ex_name) or is_masked_blank(ex_phone):
                 continue
 
-            matched: list[dict[str, str]] = []
+            matched: list[dict[str, Any]] = []
             for cand in pool.values():
                 if scalev_identity_fallback_match(
                     cand["recipient_name"],
@@ -770,6 +800,31 @@ class DB:
                     matched.append(cand)
                     if len(matched) > 1:
                         break
+
+            if len(matched) == 0:
+                row_ts = _str_ts_to_epoch(row_order_timestamp(dict(row)))
+                if row_ts > 0 and not is_masked_blank(ex_city) and "*" in ex_name:
+                    win_matched: list[dict[str, Any]] = []
+                    for cand in pool.values():
+                        if any(
+                            scalev_same_window_identity_match(
+                                cand["recipient_name"],
+                                ex_name,
+                                cand["city"],
+                                ex_city,
+                                cts,
+                                row_ts,
+                            )
+                            for cts in cand["timestamps"]
+                        ):
+                            win_matched.append(cand)
+                            if len(win_matched) > 1:
+                                break
+                    if len(win_matched) == 1:
+                        matched = win_matched
+                    elif len(win_matched) > 1:
+                        stats["ambiguous"] += 1
+                        continue
 
             if len(matched) == 0:
                 continue

@@ -3619,6 +3619,158 @@ def test_auto_refresh_default_15_and_ui_cursors():
             mw_mod.load_settings, mw_mod.save_settings = old_load, old_save
 
 
+def test_same_window_identity_fallback_different_phone_and_guards():
+    import tempfile
+    from pathlib import Path
+    import resitrack.db as db_mod
+    from resitrack.scalev_api import ScalevClient
+    from resitrack.models import ST_CANCELED_BUYER, ST_COMPLETED, scalev_same_window_identity_match
+
+    # 1. ScalevClient.extract_records preserves order_ts and order_timestamps
+    recs, fbs = ScalevClient.extract_records([
+        {
+            "order_id": "261120ROBIN1",
+            "status": "completed",
+            "shipment_receipt": "SPXID06473180919B",
+            "created_at": "2026-11-20T07:18:00Z",
+            "destination_address": {
+                "name": "Robin Soleha",
+                "phone": "6285551114110",
+                "address": "Jl. Adi Sucipto Tj. Puri",
+                "subdistrict": "Sintang",
+                "city": "Kabupaten Sintang",
+                "province": "Kalimantan Barat",
+            },
+        },
+        {
+            "order_id": "261030ABDU1",
+            "status": "completed",
+            "shipment_receipt": "SPXID06207018369A",
+            "created_at": "2026-10-30T16:15:00Z",
+            "destination_address": {
+                "name": "Abdullah Alkatiri Spi. Msi",
+                "phone": "6282177774241",
+                "address": "Jln. Asoka Kampung Lama Namlea",
+                "subdistrict": "Batabual",
+                "city": "Kabupaten Buru",
+                "province": "Maluku",
+            },
+        },
+    ])
+    assert recs[0]["order_ts"] > 0 and recs[0]["order_timestamps"] == [recs[0]["order_ts"]]
+    assert fbs[0]["order_ts"] == recs[0]["order_ts"]
+
+    # 2. Direct helper sanity: 17-min reorder passes; 28-day diff fails
+    assert scalev_same_window_identity_match(
+        "Robin Soleha", "R******a", "KAB. SINTANG, KALIMANTAN BARAT", "KAB. SINTANG, KALIMANTAN BARAT",
+        1795184280, 1795183260,
+    )
+    assert not scalev_same_window_identity_match(
+        "Shakil", "S******l", "Kota Makassar, Sulawesi Selatan", "KOTA MAKASSAR, SULAWESI SELATAN",
+        1795867140, 1793447280,
+    )
+
+    with tempfile.TemporaryDirectory() as td:
+        db = db_mod.DB(Path(td) / "layer3.db")
+        try:
+            # Target 1: Canceled reorder in Kab. Sintang (17 min diff, different phone ending ..03 vs ..10)
+            db.upsert({
+                "resi": "SPXID06123953352B",
+                "courier": "SPX",
+                "buyer_username": "enh2ryl4ij",
+                "recipient_name": "R******a",
+                "recipient_phone": "******03",
+                "city": "KAB. SINTANG, KALIMANTAN BARAT",
+                "order_date": "2026-11-20 14:01",
+                "status": ST_CANCELED_BUYER,
+            })
+            # Donor 1 (in DB)
+            db.upsert({
+                "resi": "SPXID06473180919B",
+                "courier": "SPX",
+                "buyer_username": "enh2ryl4ij",
+                "recipient_name": "Robin Soleha",
+                "recipient_phone": "085551114110",
+                "city": "KAB. SINTANG, KALIMANTAN BARAT",
+                "recipient_address": "Jl. Adi Sucipto Tj. Puri, Sintang",
+                "order_date": "2026-11-20 14:18",
+                "status": ST_COMPLETED,
+            })
+
+            # Target 2: Canceled reorder in Kab. Buru (50 min diff, different phone ending ..59 vs ..41)
+            db.upsert({
+                "resi": "ORDER-261030243FCEGV",
+                "courier": "SPX",
+                "buyer_username": "fiona.men",
+                "recipient_name": "A******i",
+                "recipient_phone": "******59",
+                "city": "KAB. BURU, MALUKU",
+                "order_date": "2026-10-30 22:25",
+                "status": ST_CANCELED_BUYER,
+            })
+            # Target 3: Makassar 28 days apart (MUST stay masked!)
+            db.upsert({
+                "resi": "ORDER-2610313U0XG5PC",
+                "courier": "SPX",
+                "buyer_username": "surayaa.32",
+                "recipient_name": "S******l",
+                "recipient_phone": "******79",
+                "city": "KOTA MAKASSAR, SULAWESI SELATAN",
+                "order_date": "2026-10-31 14:48",
+                "status": ST_CANCELED_BUYER,
+            })
+            # Donor 3 (28 days later)
+            db.upsert({
+                "resi": "SPXID06748058391B",
+                "courier": "SPX",
+                "buyer_username": "rosawir",
+                "recipient_name": "Shakil",
+                "recipient_phone": "081342566681",
+                "city": "KOTA MAKASSAR, SULAWESI SELATAN",
+                "recipient_address": "Jl. Makassar No. 1",
+                "order_date": "2026-11-28 11:59",
+                "status": ST_COMPLETED,
+            })
+
+            res = db.enrich_masked_by_identity(extra_candidates=recs + fbs)
+            assert res["updated"] == 2
+            assert set(res["updated_resis"]) == {"SPXID06123953352B", "ORDER-261030243FCEGV"}
+
+            r1 = db.get("SPXID06123953352B")
+            assert r1["recipient_name"] == "Robin Soleha"
+            assert r1["recipient_phone"] == "085551114110"
+            assert "Adi Sucipto" in r1["recipient_address"]
+
+            r2 = db.get("ORDER-261030243FCEGV")
+            assert r2["recipient_name"] == "Abdullah Alkatiri Spi. Msi"
+            assert r2["recipient_phone"] == "082177774241"
+            assert "Asoka" in r2["recipient_address"]
+
+            r3 = db.get("ORDER-2610313U0XG5PC")
+            assert r3["recipient_name"] == "S******l"
+
+            # 3. Ambiguity guard: 2 distinct R...a customers in same city & 48h window -> skipped!
+            db.upsert({
+                "resi": "SPX_AMB_TARGET",
+                "courier": "SPX",
+                "recipient_name": "R******a",
+                "recipient_phone": "******99",
+                "city": "KAB. SLEMAN, YOGYAKARTA",
+                "order_date": "2026-11-15 10:00",
+                "status": ST_CANCELED_BUYER,
+            })
+            amb_cands = [
+                {"recipient_name": "Rizka Amelia", "recipient_phone": "081111111101", "city": "KAB. SLEMAN, YOGYAKARTA", "order_date": "2026-11-15 11:00"},
+                {"recipient_name": "Rahma Nabila", "recipient_phone": "082222222202", "city": "KAB. SLEMAN, YOGYAKARTA", "order_date": "2026-11-15 12:00"},
+            ]
+            amb_res = db.enrich_masked_by_identity(extra_candidates=amb_cands)
+            assert amb_res["updated"] == 0
+            assert amb_res["ambiguous"] >= 1
+            assert db.get("SPX_AMB_TARGET")["recipient_name"] == "R******a"
+        finally:
+            db.close()
+
+
 if __name__ == "__main__":
     import gc
     from PySide6.QtWidgets import QApplication
