@@ -990,6 +990,56 @@ def format_date_short(d: date) -> str:
     return f"{d.day:02d} {_MONTHS_ID[d.month]} {d.year}"
 
 
+def _resolve_order_datetime_parts(row: dict) -> tuple[date, str] | None:
+    """Resolve canonical (order_date, 'HH:MM' or '') from order_date -> order_sn -> created_at -> last_event_time."""
+    if not isinstance(row, dict):
+        return None
+    candidates = (
+        row.get("order_date") or "",
+        infer_date_from_order_sn(row.get("order_sn") or ""),
+        row.get("created_at") or "",
+        row.get("last_event_time") or "",
+    )
+    for raw in candidates:
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        norm = parse_date_str(s) or s
+        m = re.match(r"^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}:\d{2}))?", norm)
+        if m:
+            try:
+                d = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+                hhmm = m.group(4) or ""
+                return d, hhmm
+            except ValueError:
+                continue
+    return None
+
+
+def row_order_timestamp(row: dict) -> str:
+    """Return canonical comparable timestamp 'YYYY-MM-DD HH:MM' for chronological order sorting."""
+    resolved = _resolve_order_datetime_parts(row)
+    if resolved is None:
+        return ""
+    d, hhmm = resolved
+    return f"{d.strftime('%Y-%m-%d')} {hhmm or '00:00'}"
+
+
+def format_order_time(row: dict, mode: str = "full") -> str:
+    """Format order creation date/time cleanly in Indonesian ('full' | 'compact' | 'date')."""
+    resolved = _resolve_order_datetime_parts(row)
+    if resolved is None:
+        return ""
+    d, hhmm = resolved
+    if mode == "date":
+        return f"{d.day:02d} {_MONTHS_ID[d.month]}"
+    if mode == "compact":
+        base = f"{d.day:02d} {_MONTHS_ID[d.month]}"
+        return f"{base}, {hhmm}" if hhmm else base
+    base = format_date_short(d)
+    return f"{base}, {hhmm}" if hhmm else base
+
+
 def resolve_date_range(
     preset: str,
     custom_from: date | None = None,

@@ -625,7 +625,7 @@ class DB:
         q = "SELECT * FROM shipments"
         if not include_archived:
             q += " WHERE archived=0"
-        q += " ORDER BY created_at DESC, id DESC"
+        q += " ORDER BY CASE WHEN TRIM(order_date) != '' THEN order_date ELSE created_at END DESC, created_at DESC, id DESC"
         with self._lock:
             return self.conn.execute(q).fetchall()
 

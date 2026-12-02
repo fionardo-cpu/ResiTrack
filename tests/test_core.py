@@ -2707,6 +2707,102 @@ def test_scalev_import_enrichment_and_filtering():
             mw_mod.load_settings, mw_mod.save_settings = old_load, old_save
 
 
+def test_order_date_sorting_and_status_cell_timestamp():
+    from PySide6.QtCore import QRect
+    from PySide6.QtGui import QPainter, QPixmap
+    from PySide6.QtWidgets import QApplication, QStyleOptionViewItem
+    import resitrack.config as cfg
+    import resitrack.db as db_mod
+    import resitrack.main_window as mw_mod
+    from resitrack.models import ST_RTS_BALSIS, ST_TRANSIT, format_order_time, row_order_timestamp
+
+    # 1. Verify canonical timestamp + full/compact/date Indonesian formatting
+    row_full = {"order_date": "2026-11-29 10:40", "order_sn": "261129ABC12345"}
+    assert row_order_timestamp(row_full) == "2026-11-29 10:40"
+    assert format_order_time(row_full, "full") == "29 Nov 2026, 10:40"
+    assert format_order_time(row_full, "compact") == "29 Nov, 10:40"
+    assert format_order_time(row_full, "date") == "29 Nov"
+
+    row_sn_only = {"order_date": "", "order_sn": "261125ABC12345", "created_at": "2026-12-01 18:00"}
+    assert row_order_timestamp(row_sn_only) == "2026-11-25 00:00"
+    assert format_order_time(row_sn_only, "full") == "25 Nov 2026"
+    assert format_order_time(row_sn_only, "compact") == "25 Nov"
+    assert format_order_time(row_sn_only, "date") == "25 Nov"
+
+    assert row_order_timestamp({}) == ""
+    assert format_order_time({}, "full") == ""
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        db_path = tmp / "sort_test.db"
+        settings_path = tmp / "settings.json"
+        settings_path.write_text('{"theme": "light", "inspector_open": false}', encoding="utf-8")
+
+        old_cfg_db, old_cfg_set = cfg.DB_PATH, cfg.SETTINGS_PATH
+        old_load, old_save = mw_mod.load_settings, mw_mod.save_settings
+        try:
+            cfg.DB_PATH = db_path
+            cfg.SETTINGS_PATH = settings_path
+            mw_mod.load_settings = lambda: dict(cfg.DEFAULTS, auto_refresh_minutes=0)
+            mw_mod.save_settings = lambda s: None
+
+            # Insert newer order FIRST and older order LAST (higher id/created_at for older order!)
+            db = db_mod.DB(db_path)
+            try:
+                db.upsert({
+                    "resi": "SPX_MID", "courier": "SPX", "order_sn": "261128MID00001",
+                    "buyer_username": "mid_buyer", "order_date": "2026-11-28 09:15",
+                    "order_status": "SHIPPED",
+                })
+                db.upsert({
+                    "resi": "SPX_NEW", "courier": "SPX", "order_sn": "261130NEW00001",
+                    "buyer_username": "new_buyer", "order_date": "2026-11-30 14:20",
+                    "order_status": "SHIPPED",
+                })
+                db.upsert({
+                    "resi": "SPX_OLD", "courier": "SPX", "order_sn": "261120OLD00001",
+                    "buyer_username": "old_buyer", "order_date": "2026-11-20 08:05",
+                    "order_status": "SHIPPED",
+                })
+                assert [r["resi"] for r in db.all(True)] == ["SPX_NEW", "SPX_MID", "SPX_OLD"]
+            finally:
+                db.close()
+
+            app = QApplication.instance() or QApplication([])
+            win = mw_mod.MainWindow(auto_sync=False)
+            try:
+                # Table model rows must be sorted strictly newest order_date first
+                ordered_resis = [win.proxy.index(i, 0).data(mw_mod.Qt.UserRole) for i in range(win.proxy.rowCount())]
+                assert ordered_resis == ["SPX_NEW", "SPX_MID", "SPX_OLD"]
+
+                # StatusPillDelegate order_time_text & paint across normal, RTS, dup, RTS+dup cells
+                del_status = win._delegates[mw_mod.COL["status"]]
+                assert del_status.order_time_text(row_full, "full") == "29 Nov 2026, 10:40"
+
+                cell = QRect(0, 0, 184, 60)
+                dup_rect = mw_mod.StatusPillDelegate.dup_badge_rect(
+                    cell, {"_dup_count": 3, "order_date": "2026-11-29 10:40"}, ST_RTS_BALSIS, win.table.font()
+                )
+                assert not dup_rect.isEmpty() and cell.contains(dup_rect)
+
+                pm = QPixmap(184, 60)
+                opt = QStyleOptionViewItem()
+                opt.rect = cell
+                opt.font = win.table.font()
+                painter = QPainter(pm)
+                try:
+                    for row_idx in range(win.proxy.rowCount()):
+                        del_status.paint(painter, opt, win.proxy.index(row_idx, mw_mod.COL["status"]))
+                finally:
+                    painter.end()
+            finally:
+                win.close()
+                win.db.close()
+        finally:
+            cfg.DB_PATH, cfg.SETTINGS_PATH = old_cfg_db, old_cfg_set
+            mw_mod.load_settings, mw_mod.save_settings = old_load, old_save
+
+
 if __name__ == "__main__":
     import gc
     from PySide6.QtWidgets import QApplication

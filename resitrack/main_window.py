@@ -94,6 +94,7 @@ from .models import (
     effective_status,
     format_date_short,
     format_idr,
+    format_order_time,
     is_cod_payment,
     is_masked_blank,
     payment_short_label,
@@ -101,6 +102,7 @@ from .models import (
     resolve_date_range,
     row_lifecycle,
     row_order_date,
+    row_order_timestamp,
 )
 from .shopee_api import ShopeeClient
 from .theme import (
@@ -322,6 +324,11 @@ class ResiCellDelegate(_BaseRowDelegate):
 
 class StatusPillDelegate(_BaseRowDelegate):
     @staticmethod
+    def order_time_text(row_dict: dict, mode: str = "full") -> str:
+        """Return formatted order creation date/time subtext for the Status cell."""
+        return format_order_time(row_dict, mode=mode)
+
+    @staticmethod
     def dup_badge_rect(cell_rect: QRect, row_dict: dict, status: str, base_font: QFont) -> QRect:
         """Compute exact hit/paint rect for clickable 'Duplikat · Nx' badge inside the Status column."""
         dup_cnt = int(row_dict.get("_dup_count") or 0)
@@ -369,7 +376,8 @@ class StatusPillDelegate(_BaseRowDelegate):
         is_rts = status in RTS_STATUSES
         dup_cnt = int(d.get("_dup_count") or 0)
         is_dup = dup_cnt >= 2
-        two_line = is_rts or is_dup
+        time_full = self.order_time_text(d, "full")
+        two_line = is_rts or is_dup or bool(time_full)
         text_w = fm.horizontalAdvance(short_lbl)
         pill_w = min(option.rect.width() - 12, text_w + 32)
         pill_h = 24 if two_line else 26
@@ -395,9 +403,9 @@ class StatusPillDelegate(_BaseRowDelegate):
                          fm.elidedText(short_lbl, Qt.ElideRight, txt_rect.width()))
 
         if two_line:
+            x_cur = px + 4
+            y_sub = py + pill_h + 3
             if is_rts:
-                x_sub = px + 4
-                y_sub = py + pill_h + 3
                 lc = row_lifecycle(d)
                 lc_lbl = "Selesai" if lc == CAT_FINISHED else "Berjalan"
                 f_sub = QFont(option.font)
@@ -405,8 +413,9 @@ class StatusPillDelegate(_BaseRowDelegate):
                 f_sub.setBold(lc == CAT_ACTIVE)
                 painter.setFont(f_sub)
                 painter.setPen(QColor(t["text_muted"] if lc == CAT_FINISHED else t["text_secondary"]))
-                painter.drawText(x_sub, y_sub, option.rect.width() - 16, 15,
+                painter.drawText(x_cur, y_sub, option.rect.width() - 16, 15,
                                  Qt.AlignLeft | Qt.AlignVCenter, lc_lbl)
+                x_cur += QFontMetrics(f_sub).horizontalAdvance(lc_lbl) + 6
 
             dup_rect = self.dup_badge_rect(option.rect, d, status, option.font)
             if not dup_rect.isEmpty():
@@ -424,6 +433,30 @@ class StatusPillDelegate(_BaseRowDelegate):
                 painter.setPen(QColor(d_fg))
                 painter.drawText(dup_rect, Qt.AlignCenter,
                                  fm_dup.elidedText(dup_lbl, Qt.ElideRight, dup_rect.width() - 6))
+                x_cur = dup_rect.right() + 6
+
+            if time_full:
+                rem_w = option.rect.right() - 8 - x_cur
+                if rem_w >= 26:
+                    f_time = QFont(option.font)
+                    f_time.setPointSizeF(8.5 if (not is_rts and not is_dup) else 7.8)
+                    fm_t = QFontMetrics(f_time)
+                    prefix = "· " if (is_rts and not is_dup) else ""
+                    candidates = [
+                        prefix + time_full,
+                        prefix + self.order_time_text(d, "compact"),
+                        prefix + self.order_time_text(d, "date"),
+                    ]
+                    chosen = ""
+                    for cand in candidates:
+                        if fm_t.horizontalAdvance(cand) <= rem_w:
+                            chosen = cand
+                            break
+                    if not chosen:
+                        chosen = fm_t.elidedText(candidates[-1], Qt.ElideRight, rem_w)
+                    painter.setFont(f_time)
+                    painter.setPen(QColor(t["text_muted"]))
+                    painter.drawText(x_cur, y_sub, rem_w, 16, Qt.AlignLeft | Qt.AlignVCenter, chosen)
         painter.restore()
 
 
@@ -1969,7 +2002,7 @@ class MainWindow(QMainWindow):
         hh.setSectionResizeMode(COL["event"], QHeaderView.Stretch)
         self.table.setColumnWidth(COL["buyer"], 176)
         self.table.setColumnWidth(COL["resi"], 244)
-        self.table.setColumnWidth(COL["status"], 166)
+        self.table.setColumnWidth(COL["status"], 184)
         self.table.sortByColumn(-1, Qt.AscendingOrder)
 
         self._dup_group_resis: set[str] = set()
@@ -2396,7 +2429,31 @@ class MainWindow(QMainWindow):
             d["_dup_key"] = recipient_dup_key(peers[0]) if peers else recipient_dup_key(d)
 
         if not self.show_archived and self.active_status_filter == FILTER_DUPLICATE:
-            rows.sort(key=lambda d: (d.get("_dup_key") or "", d.get("created_at") or "", d.get("resi") or ""))
+            grp_latest: dict[str, str] = {}
+            for d in rows:
+                k = d.get("_dup_key") or ""
+                ts = row_order_timestamp(d)
+                if ts > grp_latest.get(k, ""):
+                    grp_latest[k] = ts
+            rows.sort(
+                key=lambda d: (
+                    grp_latest.get(d.get("_dup_key") or "", ""),
+                    d.get("_dup_key") or "",
+                    row_order_timestamp(d),
+                    str(d.get("created_at") or ""),
+                    int(d.get("id") or 0),
+                ),
+                reverse=True,
+            )
+        else:
+            rows.sort(
+                key=lambda d: (
+                    row_order_timestamp(d),
+                    str(d.get("created_at") or ""),
+                    int(d.get("id") or 0),
+                ),
+                reverse=True,
+            )
 
         self.model.setRowCount(0)
         for d in rows:
