@@ -339,6 +339,8 @@ class ShopeeClient:
             addr = o.get("recipient_address") or {}
             rec_name = "" if is_masked_blank(addr.get("name", "")) else (addr.get("name") or "").strip()
             rec_phone = "" if is_masked_blank(addr.get("phone", "")) else (addr.get("phone") or "").strip()
+            raw_addr = (addr.get("full_address") or "").strip()
+            rec_addr = "" if is_masked_blank(raw_addr) else raw_addr
             raw_city = (addr.get("city") or "").strip()
             raw_state = (addr.get("state") or "").strip()
             if is_masked_blank(raw_city):
@@ -432,6 +434,7 @@ class ShopeeClient:
                     "buyer_username": o.get("buyer_username", ""),
                     "recipient_name": rec_name,
                     "recipient_phone": rec_phone,
+                    "recipient_address": rec_addr,
                     "city": city_val,
                     "product": items,
                     "order_source": "shopee_api",

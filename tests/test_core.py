@@ -1692,11 +1692,16 @@ def test_simultaneous_include_exclude_and_date_filter_ui():
         assert win.proxy.rowCount() == 2
         assert {win.proxy.index(i, 0).data(mw_mod.Qt.UserRole) for i in range(2)} == {"SPX_TODAY_COD_DONE", "SPX_TODAY_CANC_BUY"}
 
-        # Bulan Lalu (Last Month) -> 1 order
+        # Bulan Lalu (Last Month) — handles week_start/yesterday crossing month boundary
         pop._set_date_preset("last_month")
         app.processEvents()
-        assert win.proxy.rowCount() == 1
-        assert win.proxy.index(0, 0).data(mw_mod.Qt.UserRole) == "SPX_LM_CANC_SYS"
+        expected_lm = {"SPX_LM_CANC_SYS"}
+        if week_start.month == last_month_day.month and week_start.year == last_month_day.year:
+            expected_lm.add("JNE_WK_COD_DONE")
+        if yesterday.month == last_month_day.month and yesterday.year == last_month_day.year:
+            expected_lm.add("SPX_YEST_QRIS_DONE")
+        got_lm = {win.proxy.index(i, 0).data(mw_mod.Qt.UserRole) for i in range(win.proxy.rowCount())}
+        assert got_lm == expected_lm
 
         # Custom date range [yesterday .. today] -> 3 orders (2 today + 1 yesterday)
         pop._set_date_preset("custom")
@@ -2430,6 +2435,276 @@ def test_rejected_redelivery_vs_delivered_vs_returning_to_seller():
             assert db.get("SPX_HEAL_DELIV")["status"] == ST_DELIVERED
         finally:
             db.close()
+
+
+def test_scalev_import_enrichment_and_filtering():
+    from PySide6.QtWidgets import QApplication
+    import resitrack.config as cfg
+    import resitrack.db as db_mod
+    import resitrack.main_window as mw_mod
+    from resitrack import importer
+    from resitrack.models import scalev_matches_masked
+
+    # 1. scalev_matches_masked checks front/back initials and last 2 digits of phone
+    assert scalev_matches_masked("Mama Dea Jihan", "085366468810", "M******n", "******10") == (True, True)
+    assert scalev_matches_masked("Azwar Sp (penerimafahri)", "085245272510", "A******i", "******10") == (True, True)
+    assert scalev_matches_masked("Firdaus", "447366839363", "F*****s", "******50") == (True, False)
+    assert scalev_matches_masked("Budi Santoso", "081234567899", "M******n", "******10") == (False, False)
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        scalev_csv = tmp / "scalev_handover.csv"
+        scalev_csv.write_text(
+            "no;invoice;business_name;receipt;name;phone;address;subdistrict;city;province;postal_code;courier;courier_service;courier_aggregator_code;is_repeat;utm_source;shipment_status;platform;external_id\n"
+            "1;261012YHWCPUS;MasKo;#SPXID06095438780A;Mama Dea Jihan;6285366468810;Jl. Merdeka No. 12;Balikpapan Kota;KOTA BALIKPAPAN;KALIMANTAN TIMUR;76111;SPX Express;Reguler;mengantar;false;;;scalev;\n"
+            "2;261015TLYIPMH;MasKo;#SPXID06215606243A;Cahyo Dwi Susanto;6285101852750;Jl. Darmo No. 5;Wonokromo;KOTA SURABAYA;JAWA TIMUR;60241;SPX Express;Reguler;mengantar;false;ig;;scalev;\n"
+            "3;261015NOSHIP;MasKo;#SPXUNSHIPPED1;Belum Dikirim User;6281111111111;Jl. Pending No. 1;Coblong;KOTA BANDUNG;JAWA BARAT;40132;SPX Express;Reguler;mengantar;false;;pending;scalev;\n"
+            "4;261015NORESI;MasKo;;Tanpa Resi User;6282222222222;Jl. Kosong No. 2;;;;;SPX Express;Reguler;mengantar;false;;;scalev;\n"
+            "5;261015NOTINDB;MasKo;#SPXNOTINDB999;Bukan Shopee User;6283333333333;Jl. Luar No. 3;Gubeng;KOTA SURABAYA;JAWA TIMUR;;SPX Express;Reguler;mengantar;false;;;scalev;\n"
+            "6;261015MISMATCH;MasKo;#SPXMISMATCH01;Salah Orang;6284444444499;Jl. Salah No. 4;Tebet;JAKARTA SELATAN;DKI JAKARTA;;SPX Express;Reguler;mengantar;false;;;scalev;\n",
+            encoding="utf-8",
+        )
+        shopee_csv = tmp / "shopee_export.csv"
+        shopee_csv.write_text(
+            "No. Resi,No. Pesanan,Username (Pembeli),Status Pesanan,Nama Penerima,No. Telepon\n"
+            "SPXID06095438780A,261014JUFJQEYH,4zi99dswng,Selesai,M******n,******10\n",
+            encoding="utf-8-sig",
+        )
+
+        # 2. Header auto-detection distinguishes Scalev vs Shopee
+        assert importer.is_scalev_file(scalev_csv) is True
+        assert importer.is_scalev_file(shopee_csv) is False
+
+        # 3. parse_scalev_file strips '#', normalizes 628->08, skips missing receipt & explicit pending status
+        recs, p_stats, warns = importer.parse_scalev_file(scalev_csv)
+        assert p_stats["skipped_no_resi"] == 1
+        assert p_stats["skipped_unshipped"] == 1
+        assert [r["resi"] for r in recs] == [
+            "SPXID06095438780A",
+            "SPXID06215606243A",
+            "SPXNOTINDB999",
+            "SPXMISMATCH01",
+        ]
+        assert recs[0]["recipient_phone"] == "085366468810"
+        assert recs[0]["recipient_address"] == "Jl. Merdeka No. 12, Balikpapan Kota, KOTA BALIKPAPAN, KALIMANTAN TIMUR 76111"
+        assert recs[0]["city"] == "KOTA BALIKPAPAN, KALIMANTAN TIMUR"
+        assert len(warns) == 2
+
+        # 4. DB.enrich_from_scalev enriches shipped rows (masked & empty API), skips unshipped/not-in-DB/mismatch
+        db = db_mod.DB(tmp / "scalev_enrich.db")
+        try:
+            db.upsert({
+                "resi": "SPXID06095438780A", "courier": "SPX", "order_sn": "261014JUFJQEYH",
+                "buyer_username": "4zi99dswng", "recipient_name": "M******n", "recipient_phone": "******10",
+                "city": "KOTA BALIKPAPAN", "product": "Sarung", "order_source": "csv", "order_status": "Selesai",
+            })
+            db.upsert({
+                "resi": "SPXID06215606243A", "courier": "SPX", "order_sn": "261016QJ08F2MF",
+                "buyer_username": "fiona.men", "recipient_name": "", "recipient_phone": "",
+                "city": "", "product": "Sarung", "order_source": "shopee_api", "order_status": "SHIPPED",
+            })
+            # Existing unshipped Shopee row in DB (must NOT be enriched even if Scalev CSV had no status)
+            db.upsert({
+                "resi": "SPXNOTINDB999", "courier": "SPX", "order_sn": "261016PENDING",
+                "buyer_username": "pend_user", "order_source": "shopee_api", "order_status": "READY_TO_SHIP",
+            })
+            db.upsert({
+                "resi": "SPXMISMATCH01", "courier": "SPX", "order_sn": "261016MIS01",
+                "buyer_username": "mis_user", "recipient_name": "R****i", "recipient_phone": "******22",
+                "order_source": "csv", "order_status": "SHIPPED",
+            })
+            # Drop last record from a filtered parse + test real not_found resi too
+            enrich_input = recs + [{"resi": "SPXDOESNOTEXIST", "recipient_name": "Ghost", "recipient_phone": "08999", "recipient_address": "Jl. Hantu No. 9", "shipment_status": ""}]
+            st = db.enrich_from_scalev(enrich_input)
+            assert st["updated"] == 2
+            assert st["unshipped"] == 1
+            assert st["not_found"] == 1
+            assert st["mismatch"] == 1
+            assert len(db.all(True)) == 4
+
+            r1 = db.get("SPXID06095438780A")
+            assert r1["recipient_name"] == "Mama Dea Jihan"
+            assert r1["recipient_phone"] == "085366468810"
+            assert r1["recipient_address"] == "Jl. Merdeka No. 12, Balikpapan Kota, KOTA BALIKPAPAN, KALIMANTAN TIMUR 76111"
+            assert r1["buyer_username"] == "4zi99dswng"
+            assert r1["city"] == "KOTA BALIKPAPAN"  # existing Shopee city is preserved
+
+            r2 = db.get("SPXID06215606243A")
+            assert r2["recipient_name"] == "Cahyo Dwi Susanto"
+            assert r2["recipient_phone"] == "085101852750"
+            assert r2["recipient_address"] == "Jl. Darmo No. 5, Wonokromo, KOTA SURABAYA, JAWA TIMUR 60241"
+            assert r2["city"] == "KOTA SURABAYA, JAWA TIMUR"  # empty Shopee API city filled from Scalev
+
+            # Unshipped & mismatch rows must remain untouched (no address leaked)
+            assert (db.get("SPXNOTINDB999")["recipient_name"] or "") == ""
+            assert (db.get("SPXNOTINDB999")["recipient_address"] or "") == ""
+            assert db.get("SPXMISMATCH01")["recipient_name"] == "R****i"
+            assert (db.get("SPXMISMATCH01")["recipient_address"] or "") == ""
+
+            # Subsequent API '****' and Excel masked re-import must NOT overwrite enriched Scalev PII/address
+            db.upsert({
+                "resi": "SPXID06095438780A", "order_sn": "261014JUFJQEYH",
+                "recipient_name": "****", "recipient_phone": "****", "recipient_address": "****",
+                "order_source": "shopee_api", "order_status": "COMPLETED",
+            })
+            db.upsert({
+                "resi": "SPXID06095438780A", "order_sn": "261014JUFJQEYH",
+                "recipient_name": "M******n", "recipient_phone": "******10",
+                "order_source": "csv", "order_status": "Selesai",
+            })
+            assert db.get("SPXID06095438780A")["recipient_name"] == "Mama Dea Jihan"
+            assert db.get("SPXID06095438780A")["recipient_phone"] == "085366468810"
+            assert db.get("SPXID06095438780A")["recipient_address"] == "Jl. Merdeka No. 12, Balikpapan Kota, KOTA BALIKPAPAN, KALIMANTAN TIMUR 76111"
+
+            # Verify InspectorPanel shows Alamat when populated and hides when empty
+            from resitrack.inspector import InspectorPanel
+            _app = QApplication.instance() or QApplication([])
+            insp = InspectorPanel()
+            try:
+                insp.set_rows([dict(r2)])
+                assert not insp._k_address.isHidden()
+                assert not insp._lbl_address.isHidden()
+                assert "Jl. Darmo No. 5" in insp._lbl_address.text()
+                assert insp._lbl_city.text() == "KOTA SURABAYA, JAWA TIMUR"
+                insp.set_rows([dict(db.get("SPXMISMATCH01"))])
+                assert insp._k_address.isHidden()
+                assert insp._lbl_address.isHidden()
+            finally:
+                insp.close()
+        finally:
+            db.close()
+
+        # 5. Drag-and-drop / MainWindow._import_paths auto-routes Scalev file cleanly without adding non-Shopee rows
+        scalev_clean = tmp / "scalev_clean.csv"
+        scalev_clean.write_text(
+            "no;invoice;business_name;receipt;name;phone;courier;shipment_status;platform;external_id\n"
+            "1;INV1;MasKo;#SPXID06095438780A;Mama Dea Jihan;6285366468810;JNE;;scalev;\n"
+            "2;INV2;MasKo;#SPXID06095438780A;Mama Dea DupCanceled;6285366468810;JNE;canceled;scalev;\n"
+            "3;INV3;MasKo;#SPXONLYSCALEV;Tidak Ada Di Shopee;6281999999999;SPX Express;;scalev;\n",
+            encoding="utf-8",
+        )
+        assert scalev_matches_masked("", "0812345610", "M******n", "******10") == (False, True)
+
+        # Mixed full (Scalev-enriched) + masked (Shopee) rows unify in compute_duplicate_groups,
+        # whereas another unmasked customer ('Hendra Kusuma') stays separate.
+        from resitrack.models import compute_duplicate_groups
+        mixed_groups = compute_duplicate_groups([
+            {
+                "resi": "SPX_FULL_1",
+                "recipient_name": "Herman Iskandar",
+                "recipient_phone": "081284764223",
+                "city": "KAB. BOGOR, JAWA BARAT",
+            },
+            {
+                "resi": "SPX_MASK_1",
+                "recipient_name": "H******r",
+                "recipient_phone": "******23",
+                "city": "KAB. BOGOR, JAWA BARAT",
+            },
+            {
+                "resi": "SPX_OTHER_FULL",
+                "recipient_name": "Hendra Kusuma",
+                "recipient_phone": "089999999923",
+                "city": "KAB. BOGOR, JAWA BARAT",
+            },
+        ])
+        assert len(mixed_groups) == 1
+        only_grp = list(mixed_groups.values())[0]
+        assert {r["resi"] for r in only_grp} == {"SPX_FULL_1", "SPX_MASK_1"}
+
+        # Two distinct full customers sharing exact masked initials + suffix never falsely merge
+        assert compute_duplicate_groups([
+            {
+                "resi": "SPX_F1",
+                "recipient_name": "Herman Iskandar",
+                "recipient_phone": "081284764223",
+                "city": "KAB. BOGOR, JAWA BARAT",
+            },
+            {
+                "resi": "SPX_F2",
+                "recipient_name": "Hendra Nasir",
+                "recipient_phone": "089999999923",
+                "city": "KAB. BOGOR, JAWA BARAT",
+            },
+        ]) == {}
+
+        # If Scalev has a conflicting duplicate row for an already unmasked row, enrich_from_scalev never overwrites it
+        db_dup_chk = db_mod.DB(tmp / "scalev_no_overwrite.db")
+        try:
+            db_dup_chk.upsert({
+                "resi": "SPXID_LOCK", "courier": "SPX", "order_sn": "261014LOCK1",
+                "recipient_name": "Mama Dea Jihan", "recipient_phone": "085366468810",
+                "order_source": "csv", "order_status": "SHIPPED",
+            })
+            st_lock = db_dup_chk.enrich_from_scalev([
+                {"resi": "SPXID_LOCK", "recipient_name": "Mama Dea Lain", "recipient_phone": "085366468899", "shipment_status": ""},
+            ])
+            assert st_lock["unchanged"] == 1
+            assert db_dup_chk.get("SPXID_LOCK")["recipient_name"] == "Mama Dea Jihan"
+            assert db_dup_chk.get("SPXID_LOCK")["recipient_phone"] == "085366468810"
+
+            # Two-stage Order Export CSV (with store_name, shipment_receipt, customer_*, destination_*)
+            # populates missing recipient_address on already-unmasked rows, while rejecting mismatch
+            order_export_csv = tmp / "scalev_order_export.csv"
+            order_export_csv.write_text(
+                "order_id,store_name,handler_name,utm_source,is_repeat,shipment_receipt,customer_name,customer_phone,customer_address,destination_subdistrict,destination_city,destination_province,destination_postal_code,shipment_status\n"
+                "ORD-1,Toko Utama,Admin1,ig,false,#SPXID_LOCK,Mama Dea Jihan,6285366468810,Jl. Sudirman No. 88,Tampan,KOTA PEKANBARU,RIAU,28293,shipped\n"
+                "ORD-2,Toko Utama,Admin1,ig,false,#SPXID_LOCK2,Orang Lain,6289999999999,Jl. Palsu No. 1,Tampan,KOTA PEKANBARU,RIAU,28293,shipped\n",
+                encoding="utf-8",
+            )
+            assert importer.is_scalev_file(order_export_csv) is True
+            exp_recs, exp_stats, _ = importer.parse_scalev_file(order_export_csv)
+            assert exp_stats["parsed"] == 2
+            assert exp_recs[0]["recipient_name"] == "Mama Dea Jihan"  # must not pick store_name
+            db_dup_chk.upsert({
+                "resi": "SPXID_LOCK2", "courier": "SPX", "order_sn": "261014LOCK2",
+                "recipient_name": "Nur Hidayat", "recipient_phone": "085263757855",
+                "order_source": "csv", "order_status": "SHIPPED",
+            })
+            st_exp = db_dup_chk.enrich_from_scalev(exp_recs)
+            assert st_exp["updated"] == 1
+            assert st_exp["mismatch"] == 1
+            assert db_dup_chk.get("SPXID_LOCK")["recipient_address"] == "Jl. Sudirman No. 88, Tampan, KOTA PEKANBARU, RIAU 28293"
+            assert (db_dup_chk.get("SPXID_LOCK2")["recipient_address"] or "") == ""
+        finally:
+            db_dup_chk.close()
+        db_path = tmp / "mw_scalev.db"
+        settings_path = tmp / "settings.json"
+        settings_path.write_text('{"theme": "light", "inspector_open": true}', encoding="utf-8")
+        old_cfg_db, old_cfg_set = cfg.DB_PATH, cfg.SETTINGS_PATH
+        old_load, old_save = mw_mod.load_settings, mw_mod.save_settings
+        try:
+            cfg.DB_PATH = db_path
+            cfg.SETTINGS_PATH = settings_path
+            mw_mod.load_settings = lambda: dict(cfg.DEFAULTS, auto_refresh_minutes=0)
+            mw_mod.save_settings = lambda s: None
+
+            db_mw = db_mod.DB(db_path)
+            db_mw.upsert({
+                "resi": "SPXID06095438780A", "courier": "SPX", "order_sn": "261014JUFJQEYH",
+                "buyer_username": "4zi99dswng", "order_source": "shopee_api", "order_status": "SHIPPED",
+            })
+            db_mw.close()
+
+            _app = QApplication.instance() or QApplication([])
+            win = mw_mod.MainWindow(auto_sync=False)
+            win.track_rows = lambda *a, **kw: None
+            try:
+                assert hasattr(win, "_act_import_scalev")
+                assert hasattr(win, "_act_scalev")
+                win._import_paths([str(scalev_clean)])
+                rows_now = [dict(r) for r in win.db.all(True)]
+                assert len(rows_now) == 1
+                assert rows_now[0]["recipient_name"] == "Mama Dea Jihan"
+                assert rows_now[0]["recipient_phone"] == "085366468810"
+                assert rows_now[0]["courier"] == "SPX"  # Scalev 'JNE' never overrides Shopee's SPX courier
+                assert "1 data customer dilengkapi" in win.statusBar().currentMessage()
+            finally:
+                win.close()
+                win.db.close()
+        finally:
+            cfg.DB_PATH, cfg.SETTINGS_PATH = old_cfg_db, old_cfg_set
+            mw_mod.load_settings, mw_mod.save_settings = old_load, old_save
 
 
 if __name__ == "__main__":

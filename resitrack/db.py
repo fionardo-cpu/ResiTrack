@@ -15,16 +15,19 @@ from .models import (
     ST_CANCELED_BUYER,
     ST_CANCELED_SYSTEM,
     ST_DELIVERED,
+    ST_ERROR,
     ST_PENDING,
     ST_RTS_BALSIS,
     ST_RTS_REJECTED,
     ST_RTS_RETURN,
     ST_TRANSIT,
+    ST_UNKNOWN,
     infer_date_from_order_sn,
     is_masked_blank,
     merge_products,
     resolve_overall_status,
     row_lifecycle,
+    scalev_matches_masked,
 )
 
 SCHEMA = """
@@ -37,6 +40,7 @@ CREATE TABLE IF NOT EXISTS shipments (
     recipient_name     TEXT DEFAULT '',
     recipient_phone    TEXT DEFAULT '',
     city               TEXT DEFAULT '',
+    recipient_address  TEXT DEFAULT '',
     product            TEXT DEFAULT '',
     order_source       TEXT DEFAULT 'manual',    -- manual | csv | shopee_api
     order_status       TEXT DEFAULT '',          -- Status Pesanan Shopee (Selesai, Batal, Dikirim, dll)
@@ -64,7 +68,7 @@ CREATE INDEX IF NOT EXISTS idx_ship_order ON shipments(order_sn);
 
 FIELDS = [
     "resi", "courier", "order_sn", "buyer_username", "recipient_name",
-    "recipient_phone", "city", "product", "order_source", "order_status",
+    "recipient_phone", "city", "recipient_address", "product", "order_source", "order_status",
     "cancel_by", "cancel_reason", "payment_method", "total_payment",
     "payment_details_json", "order_date", "note"
 ]
@@ -145,6 +149,7 @@ class DB:
             "ALTER TABLE shipments ADD COLUMN total_payment INTEGER DEFAULT 0",
             "ALTER TABLE shipments ADD COLUMN payment_details_json TEXT DEFAULT '{}'",
             "ALTER TABLE shipments ADD COLUMN order_date TEXT DEFAULT ''",
+            "ALTER TABLE shipments ADD COLUMN recipient_address TEXT DEFAULT ''",
         ):
             try:
                 self.conn.execute(ddl)
@@ -159,12 +164,12 @@ class DB:
             if inferred:
                 self.conn.execute("UPDATE shipments SET order_date=? WHERE id=?", (inferred, md["id"]))
         masked_rows = self.conn.execute(
-            "SELECT id, recipient_name, recipient_phone, city FROM shipments "
-            "WHERE recipient_name LIKE '%*%' OR recipient_phone LIKE '%*%' OR city LIKE '%*%'"
+            "SELECT id, recipient_name, recipient_phone, city, recipient_address FROM shipments "
+            "WHERE recipient_name LIKE '%*%' OR recipient_phone LIKE '%*%' OR city LIKE '%*%' OR recipient_address LIKE '%*%'"
         ).fetchall()
         for mr in masked_rows:
             upd_cols: dict[str, str] = {}
-            for col in ("recipient_name", "recipient_phone", "city"):
+            for col in ("recipient_name", "recipient_phone", "city", "recipient_address"):
                 v = (mr[col] or "").strip()
                 if v and is_masked_blank(v):
                     upd_cols[col] = ""
@@ -287,7 +292,7 @@ class DB:
                 if not cur_val and d_val:
                     updates[f] = d_val
 
-            for f in ("recipient_name", "recipient_phone"):
+            for f in ("recipient_name", "recipient_phone", "recipient_address"):
                 cur_val = (updates.get(f, keeper[f]) or "").strip()
                 d_val = (dup[f] or "").strip()
                 if d_val and not is_masked_blank(d_val) and (
@@ -426,7 +431,7 @@ class DB:
                 clean_data = dict(data, resi=resi)
                 if order_sn:
                     clean_data["order_sn"] = order_sn
-                for pii_f in ("recipient_name", "recipient_phone", "city"):
+                for pii_f in ("recipient_name", "recipient_phone", "city", "recipient_address"):
                     if pii_f in clean_data and is_masked_blank(clean_data[pii_f] or ""):
                         clean_data[pii_f] = ""
                 if not (clean_data.get("order_date") or "").strip():
@@ -485,9 +490,9 @@ class DB:
                 if val and not (row[f] or "").strip():
                     changes[f] = val
 
-            # Preserve partially masked Excel recipient/phone/city; never overwrite with empty or "****",
+            # Preserve partially masked Excel recipient/phone/city/address; never overwrite with empty or "****",
             # but allow automatic upgrade from partial ("M******o") to full unmasked PII ("Mulyono").
-            for f in ("recipient_name", "recipient_phone"):
+            for f in ("recipient_name", "recipient_phone", "recipient_address"):
                 val = (data.get(f) or "").strip()
                 ex_val = (row[f] or "").strip()
                 if val and not is_masked_blank(val) and (
@@ -665,6 +670,102 @@ class DB:
         with self._lock:
             row = self.conn.execute("SELECT COUNT(*) as cnt FROM shipments WHERE archived=1").fetchone()
             return int(row["cnt"]) if row else 0
+
+    def enrich_from_scalev(self, records: list[dict]) -> dict[str, Any]:
+        """Enrich recipient_name, recipient_phone, recipient_address & blank city on existing shipped orders matching resi.
+
+        Never inserts new orders not already in Shopee DB, skips pre-pickup/unshipped rows,
+        and verifies masked name initials / last 2 phone digits when present.
+        """
+        stats: dict[str, Any] = {
+            "updated": 0,
+            "unchanged": 0,
+            "not_found": 0,
+            "unshipped": 0,
+            "mismatch": 0,
+            "mismatch_resis": [],
+            "updated_resis": [],
+        }
+        if not records:
+            return stats
+
+        with self._lock:
+            for rec in records:
+                resi = _norm_resi_key(rec.get("resi") or "")
+                if not resi or resi.startswith("ORDER-"):
+                    continue
+                in_name = (rec.get("recipient_name") or "").strip()
+                in_phone = (rec.get("recipient_phone") or "").strip()
+                in_addr = (rec.get("recipient_address") or "").strip()
+                in_city = (rec.get("city") or "").strip()
+                if not (in_name or in_phone or in_addr or in_city):
+                    continue
+
+                row = self.conn.execute(
+                    "SELECT * FROM shipments WHERE UPPER(TRIM(resi))=?", (resi,)
+                ).fetchone()
+                if row is None:
+                    stats["not_found"] += 1
+                    continue
+
+                row_resi = str(row["resi"] or "").strip()
+                row_st = (row["status"] or "").strip()
+                ord_rank = _order_status_rank(row["order_status"] or "")
+                if (
+                    row_resi.startswith("ORDER-")
+                    or row_st == ST_PENDING
+                    or (ord_rank <= 2 and row_st in (ST_PENDING, ST_UNKNOWN, ST_ERROR))
+                ):
+                    stats["unshipped"] += 1
+                    continue
+
+                ex_name = (row["recipient_name"] or "").strip()
+                ex_phone = (row["recipient_phone"] or "").strip()
+                ex_addr = (row["recipient_address"] or "").strip()
+                ex_city = (row["city"] or "").strip()
+                has_existing_name = bool(ex_name and not is_masked_blank(ex_name))
+                has_existing_phone = bool(ex_phone and not is_masked_blank(ex_phone))
+
+                name_ok, phone_ok = scalev_matches_masked(in_name, in_phone, ex_name, ex_phone)
+                conflict = False
+                if has_existing_name and has_existing_phone:
+                    conflict = (not name_ok) and (not phone_ok)
+                elif has_existing_name:
+                    conflict = not name_ok
+                elif has_existing_phone:
+                    conflict = not phone_ok
+
+                if conflict:
+                    stats["mismatch"] += 1
+                    stats["mismatch_resis"].append(row_resi)
+                    continue
+
+                changes: dict[str, str] = {}
+                for col, in_val, ex_val in (
+                    ("recipient_name", in_name, ex_name),
+                    ("recipient_phone", in_phone, ex_phone),
+                    ("recipient_address", in_addr, ex_addr),
+                    ("city", in_city, ex_city),
+                ):
+                    needs = (not ex_val) or is_masked_blank(ex_val) or ("*" in ex_val)
+                    if in_val and needs and in_val != ex_val:
+                        changes[col] = in_val
+
+                if not changes:
+                    stats["unchanged"] += 1
+                    continue
+
+                sets = ",".join(f"{k}=?" for k in changes)
+                self.conn.execute(
+                    f"UPDATE shipments SET {sets} WHERE id=?",
+                    (*changes.values(), row["id"]),
+                )
+                stats["updated"] += 1
+                stats["updated_resis"].append(row_resi)
+
+            if stats["updated"] > 0:
+                self.conn.commit()
+        return stats
 
     def close(self) -> None:
         with self._lock:

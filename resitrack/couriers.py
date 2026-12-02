@@ -37,7 +37,7 @@ _session.headers.update({"User-Agent": UA, "Accept": "application/json, text/pla
 
 # --------------------------------------------------------------------------- helpers
 def normalize_resi(value: str) -> str:
-    cleaned = re.sub(r"[\s\-]", "", str(value or "")).upper()
+    cleaned = re.sub(r"[\s\-#]", "", str(value or "")).upper()
     if cleaned.endswith(".0") and cleaned[:-2].isdigit():
         cleaned = cleaned[:-2]
     return cleaned

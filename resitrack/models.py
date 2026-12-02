@@ -793,6 +793,40 @@ def is_masked_blank(val: str) -> bool:
     return not any(ch.isalnum() for ch in s)
 
 
+def scalev_matches_masked(
+    full_name: str,
+    full_phone: str,
+    existing_name: str,
+    existing_phone: str,
+) -> tuple[bool, bool]:
+    """Compare Scalev full name/phone against existing name initials & last 2 phone digits."""
+    fn_alnum = [ch for ch in (full_name or "").strip().lower() if ch.isalnum()]
+    en = (existing_name or "").strip().lower()
+    name_ok = True
+    if en and not is_masked_blank(en):
+        if not fn_alnum:
+            name_ok = False
+        elif "*" in en:
+            first_ok = (fn_alnum[0] == en[0]) if en[0].isalnum() else True
+            last_ok = (fn_alnum[-1] == en[-1]) if en[-1].isalnum() else True
+            name_ok = first_ok and last_ok
+        else:
+            en_alnum = [ch for ch in en if ch.isalnum()]
+            name_ok = bool(en_alnum) and fn_alnum[0] == en_alnum[0] and fn_alnum[-1] == en_alnum[-1]
+
+    fp_digits = re.sub(r"\D", "", str(full_phone or ""))
+    ep_digits = re.sub(r"\D", "", str(existing_phone or ""))
+    phone_ok = True
+    if existing_phone and not is_masked_blank(existing_phone) and ep_digits:
+        if not fp_digits:
+            phone_ok = False
+        else:
+            suffix = ep_digits[-2:] if len(ep_digits) >= 2 else ep_digits
+            phone_ok = fp_digits.endswith(suffix)
+
+    return name_ok, phone_ok
+
+
 def recipient_dup_key(row: dict) -> str:
     """Normalized key for detecting orders sharing the same recipient name & phone (with city guard for masked PII)."""
     raw_name = (row.get("recipient_name") or "").strip()
@@ -811,15 +845,51 @@ def recipient_dup_key(row: dict) -> str:
     return f"{name}|{raw_phone}|{city}"
 
 
+def _norm_city(row: dict) -> str:
+    raw = (row.get("city") or "").strip()
+    return "" if is_masked_blank(raw) else re.sub(r"\s+", " ", raw).lower()
+
+
 def compute_duplicate_groups(rows: list[dict]) -> dict[str, list[dict]]:
-    """Group orders sharing the same recipient_dup_key (size >= 2)."""
-    groups: dict[str, list[dict]] = {}
+    """Group orders sharing the same recipient, unifying Scalev full rows with masked Shopee peers."""
+    full_groups: dict[str, list[dict]] = {}
+    masked_rows: list[dict] = []
     for r in rows:
         k = recipient_dup_key(r)
         if not k:
             continue
-        groups.setdefault(k, []).append(r)
-    return {k: grp for k, grp in groups.items() if len(grp) >= 2}
+        if "*" in (r.get("recipient_name") or "") or "*" in (r.get("recipient_phone") or ""):
+            masked_rows.append(r)
+        else:
+            full_groups.setdefault(k, []).append(r)
+
+    masked_groups: dict[str, list[dict]] = {}
+    for mr in masked_rows:
+        m_city = _norm_city(mr)
+        matched_keys: list[str] = []
+        for fkey, grp in full_groups.items():
+            fr = grp[0]
+            f_city = _norm_city(fr)
+            if m_city and f_city and m_city != f_city:
+                continue
+            name_ok, phone_ok = scalev_matches_masked(
+                fr.get("recipient_name") or "",
+                fr.get("recipient_phone") or "",
+                mr.get("recipient_name") or "",
+                mr.get("recipient_phone") or "",
+            )
+            if name_ok and phone_ok:
+                matched_keys.append(fkey)
+        if len(matched_keys) == 1:
+            full_groups[matched_keys[0]].append(mr)
+        else:
+            masked_groups.setdefault(recipient_dup_key(mr), []).append(mr)
+
+    combined = {k: grp for k, grp in full_groups.items() if len(grp) >= 2}
+    for k, grp in masked_groups.items():
+        if len(grp) >= 2:
+            combined[k] = grp
+    return combined
 
 
 def duplicate_resi_map(rows: list[dict]) -> dict[str, list[dict]]:

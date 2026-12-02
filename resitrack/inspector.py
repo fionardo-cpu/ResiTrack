@@ -517,9 +517,10 @@ class InspectorPanel(QWidget):
         _, self._lbl_shop_status = kv_row(2, "Status Shopee")
         _, self._lbl_recipient = kv_row(3, "Penerima")
         _, self._lbl_city = kv_row(4, "Tujuan")
-        _, self._lbl_product = kv_row(5, "Produk")
-        self._k_cancel, self._lbl_cancel = kv_row(6, "Alasan Batal")
-        self._k_note, self._lbl_note = kv_row(7, "Catatan")
+        self._k_address, self._lbl_address = kv_row(5, "Alamat")
+        _, self._lbl_product = kv_row(6, "Produk")
+        self._k_cancel, self._lbl_cancel = kv_row(7, "Alasan Batal")
+        self._k_note, self._lbl_note = kv_row(8, "Catatan")
 
         oc_lay.addLayout(grid)
         b_lay.addWidget(self._order_card)
@@ -823,9 +824,16 @@ class InspectorPanel(QWidget):
         else:
             self._lbl_recipient.setText("-")
 
+        raw_addr = (r.get("recipient_address") or "").strip()
+        if is_masked_blank(raw_addr):
+            raw_addr = ""
+        self._k_address.setVisible(bool(raw_addr))
+        self._lbl_address.setVisible(bool(raw_addr))
+        self._lbl_address.setText(raw_addr or "-")
+
         raw_city = (r.get("city") or "").strip()
         if is_masked_blank(raw_city):
-            self._lbl_city.setText("Disensor Shopee API" if is_api else "-")
+            self._lbl_city.setText("Disensor Shopee API" if (is_api and not raw_addr) else "-")
         else:
             self._lbl_city.setText(raw_city)
         self._lbl_product.setText(r.get("product") or "-")

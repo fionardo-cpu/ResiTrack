@@ -682,6 +682,289 @@ def parse_file(path: str | Path) -> tuple[list[dict], list[str]]:
     return ordered_recs, warnings
 
 
+SCALEV_ALIASES: dict[str, list[str]] = {
+    "resi": [
+        "receipt", "shipment_receipt", "shipment receipt",
+        "no. resi", "no resi", "nomor resi", "resi", "awb",
+        "tracking_number", "tracking number", "waybill",
+    ],
+    "recipient_name": [
+        "name", "customer_name", "customer name", "destination_name",
+        "receiver_name", "nama penerima", "nama customer", "nama",
+        "recipient_name", "recipient name", "recipient",
+    ],
+    "recipient_phone": [
+        "phone", "customer_phone", "customer phone", "destination_phone",
+        "receiver_phone", "no. telepon", "no telepon", "no. hp", "no hp",
+        "whatsapp", "phone_number", "telepon",
+    ],
+    "address": [
+        "address", "full_address", "shipping_address", "destination_address",
+        "customer_address", "receiver_address", "street_address", "alamat",
+        "alamat lengkap", "alamat pengiriman", "alamat penerima", "detail alamat",
+    ],
+    "subdistrict": [
+        "destination_subdistrict", "customer_subdistrict", "subdistrict",
+        "subdistrict_name", "district", "kecamatan", "kelurahan", "desa",
+    ],
+    "city": [
+        "destination_city", "customer_city", "receiver_city", "city",
+        "city_name", "kota", "kabupaten", "kota/kabupaten", "regency",
+    ],
+    "province": [
+        "destination_province", "customer_province", "receiver_province",
+        "province", "province_name", "provinsi", "propinsi", "state",
+    ],
+    "postal_code": [
+        "destination_postal_code", "postal_code", "zip_code", "zipcode",
+        "zip", "postcode", "kode_pos", "kode pos", "kodepos",
+    ],
+    "shipment_status": [
+        "shipment_status", "shipping_status", "status pengiriman", "status", "order_status",
+    ],
+}
+
+_SCALEV_MARKER_HEADERS = {
+    "receipt", "shipment_receipt", "invoice", "business_name", "store_name",
+    "handler_name", "utm_source", "is_repeat", "courier_service",
+    "courier_aggregator_code", "shipment_status", "platform", "external_id",
+}
+
+_SCALEV_UNSHIPPED_STATUSES = (
+    "draft", "pending", "unpaid", "confirmed", "processing", "in_process",
+    "ready", "ready_to_ship", "to_ship", "unshipped", "belum dikirim",
+    "perlu dikirim", "sedang dikemas", "menunggu", "waiting", "pickup",
+    "created", "manifest", "canceled", "cancelled", "batal", "rejected",
+)
+
+_SCALEV_SHIPPED_ALLOW = (
+    "shipped", "in_transit", "transit", "delivered", "completed", "sent",
+    "dikirim", "terkirim", "selesai", "rts", "returned", "out_for_delivery",
+)
+
+
+def _normalize_scalev_phone(raw: str) -> str:
+    """Normalize Scalev phone string (e.g. '6285366468810' -> '085366468810')."""
+    s = re.sub(r"[\s'\"#\-()]", "", str(raw or "").strip())
+    if not s or s.upper() in ("-", "NONE", "NULL", "NAN"):
+        return ""
+    digits = re.sub(r"\D", "", s)
+    if digits.startswith("628") and len(digits) >= 10:
+        return "0" + digits[2:]
+    return digits or s
+
+
+def _compose_scalev_address(
+    addr: str,
+    subdistrict: str,
+    city: str,
+    province: str,
+    postal_code: str,
+) -> tuple[str, str]:
+    """Compose (full_address, city_region) cleanly without duplicating overlapping area tokens."""
+    def _clean(val: str) -> str:
+        s = re.sub(r"\s+", " ", str(val or "")).strip()
+        return "" if s.upper() in ("", "-", "NONE", "NULL", "NAN") else s
+
+    c_addr = _clean(addr)
+    c_sub = _clean(subdistrict)
+    c_city = _clean(city)
+    c_prov = _clean(province)
+    c_zip = _clean(postal_code)
+
+    city_region = (
+        f"{c_city}, {c_prov}"
+        if (c_city and c_prov and c_prov.lower() not in c_city.lower())
+        else (c_city or c_prov)
+    )
+
+    if not (c_addr or c_sub or c_zip):
+        return "", city_region
+
+    parts: list[str] = []
+    if c_addr:
+        parts.append(c_addr)
+    seen_low = c_addr.lower()
+    for seg in (c_sub, c_city, c_prov):
+        if seg and seg.lower() not in seen_low:
+            parts.append(seg)
+            seen_low += " " + seg.lower()
+    full_addr = ", ".join(parts)
+    if c_zip and c_zip not in full_addr:
+        full_addr = f"{full_addr} {c_zip}".strip()
+    return full_addr, city_region
+
+
+def _map_scalev_headers(headers: list[str]) -> dict[str, int]:
+    norm = [_norm_header(h) for h in headers]
+    mapping: dict[str, int] = {}
+
+    for field, names in SCALEV_ALIASES.items():
+        for name in names:
+            for i, h in enumerate(norm):
+                if h and h == name and i not in mapping.values():
+                    mapping[field] = i
+                    break
+            if field in mapping:
+                break
+
+    for field, names in SCALEV_ALIASES.items():
+        if field in mapping:
+            continue
+        for name in names:
+            if len(name) < 5:
+                continue
+            for i, h in enumerate(norm):
+                if h and i not in mapping.values() and (name in h or (len(h) >= 5 and h in name)):
+                    mapping[field] = i
+                    break
+            if field in mapping:
+                break
+
+    return mapping
+
+
+def is_scalev_headers(headers: list[str]) -> bool:
+    """Return True if header row matches Scalev export format (not Shopee export)."""
+    norm = {_norm_header(h) for h in headers if str(h or "").strip()}
+    if not norm:
+        return False
+    if any(sp in norm for sp in ("no. pesanan", "no pesanan", "username (pembeli)", "username pembeli", "order_sn")):
+        return False
+    cust_cols = (
+        set(SCALEV_ALIASES["recipient_name"])
+        | set(SCALEV_ALIASES["recipient_phone"])
+        | set(SCALEV_ALIASES["address"])
+    )
+    if any(rc in norm for rc in ("receipt", "shipment_receipt", "shipment receipt")) and bool(norm & cust_cols):
+        return True
+    markers = len(norm & _SCALEV_MARKER_HEADERS)
+    if markers >= 2:
+        m = _map_scalev_headers(headers)
+        return "resi" in m and ("recipient_name" in m or "recipient_phone" in m or "address" in m)
+    return False
+
+
+def is_scalev_file(path: str | Path) -> bool:
+    """Inspect a spreadsheet/CSV file and return True if it matches Scalev export headers."""
+    try:
+        sheets = _read_sheets(Path(path))
+    except Exception:
+        return False
+    for _s_name, rows in sheets:
+        for r in rows[:20]:
+            if is_scalev_headers(r):
+                return True
+    return False
+
+
+def parse_scalev_file(path: str | Path) -> tuple[list[dict], dict[str, int], list[str]]:
+    """Parse Scalev export (CSV/XLSX/XLS) returning (records, stats, warnings) for shipped resi enrichment."""
+    sheets = _read_sheets(Path(path))
+    if not sheets:
+        raise ValueError("File Scalev kosong atau tidak berisi baris data.")
+
+    target_rows: list[list[str]] = []
+    header_idx: int | None = None
+    mapping: dict[str, int] = {}
+
+    for _s_name, s_rows in sheets:
+        for i, r in enumerate(s_rows[:50]):
+            m = _map_scalev_headers(r)
+            if "resi" in m and ("recipient_name" in m or "recipient_phone" in m or "address" in m):
+                target_rows = s_rows
+                header_idx = i
+                mapping = m
+                break
+        if header_idx is not None:
+            break
+
+    if header_idx is None:
+        raise ValueError(
+            "Kolom 'receipt' (resi) dan kolom customer/alamat Scalev tidak ditemukan.\n"
+            "Pastikan file yang dipilih merupakan export order Scalev."
+        )
+
+    stats = {
+        "total_rows": 0,
+        "parsed": 0,
+        "skipped_no_resi": 0,
+        "skipped_unshipped": 0,
+        "skipped_empty": 0,
+    }
+    by_resi: dict[str, dict] = {}
+    ordered_recs: list[dict] = []
+
+    for r in target_rows[header_idx + 1:]:
+        def g(field: str) -> str:
+            idx = mapping.get(field)
+            if idx is not None and idx < len(r) and r[idx] is not None:
+                return _clean_cell_str(r[idx])
+            return ""
+
+        raw_resi = g("resi")
+        if _norm_header(raw_resi) in SCALEV_ALIASES["resi"]:
+            continue
+
+        stats["total_rows"] += 1
+        resi = normalize_resi(raw_resi)
+        if not resi or resi in ("-", "NONE", "NULL", "NAN", "0"):
+            stats["skipped_no_resi"] += 1
+            continue
+
+        raw_status = g("shipment_status").strip()
+        if raw_status:
+            st_low = raw_status.lower()
+            is_allowed = any(tok in st_low for tok in _SCALEV_SHIPPED_ALLOW)
+            is_unshipped = any(
+                st_low == tok or re.search(rf"\b{re.escape(tok)}\b", st_low)
+                for tok in _SCALEV_UNSHIPPED_STATUSES
+            )
+            if is_unshipped and not is_allowed:
+                stats["skipped_unshipped"] += 1
+                continue
+
+        name = re.sub(r"\s+", " ", g("recipient_name")).strip()
+        phone = _normalize_scalev_phone(g("recipient_phone"))
+        full_addr, city_region = _compose_scalev_address(
+            g("address"), g("subdistrict"), g("city"), g("province"), g("postal_code")
+        )
+        if not (name or phone or full_addr or city_region):
+            stats["skipped_empty"] += 1
+            continue
+
+        existing = by_resi.get(resi)
+        if existing is None:
+            rec = {
+                "resi": resi,
+                "recipient_name": name,
+                "recipient_phone": phone,
+                "recipient_address": full_addr,
+                "city": city_region,
+                "shipment_status": raw_status,
+            }
+            by_resi[resi] = rec
+            ordered_recs.append(rec)
+        else:
+            if name and not existing["recipient_name"]:
+                existing["recipient_name"] = name
+            if phone and not existing["recipient_phone"]:
+                existing["recipient_phone"] = phone
+            if full_addr and not existing["recipient_address"]:
+                existing["recipient_address"] = full_addr
+            if city_region and not existing["city"]:
+                existing["city"] = city_region
+
+    stats["parsed"] = len(ordered_recs)
+    warnings: list[str] = []
+    if stats["skipped_no_resi"]:
+        warnings.append(f"{stats['skipped_no_resi']} baris Scalev tanpa nomor resi dilewati.")
+    if stats["skipped_unshipped"]:
+        warnings.append(f"{stats['skipped_unshipped']} baris Scalev berstatus belum dikirim dilewati.")
+
+    return ordered_recs, stats, warnings
+
+
 def write_template(path: str | Path) -> None:
     with open(path, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)
@@ -695,8 +978,8 @@ def export_csv(path: str | Path, rows) -> None:
     cols = [
         "resi", "courier", "order_sn", "order_date", "buyer_username", "order_status", "status",
         "payment_method", "total_payment", "cancel_by", "cancel_reason",
-        "last_event", "last_event_time", "recipient_name", "city", "product", "last_checked",
-        "tracking_source", "note"
+        "last_event", "last_event_time", "recipient_name", "recipient_phone", "city", "recipient_address",
+        "product", "last_checked", "tracking_source", "note"
     ]
     with open(path, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)

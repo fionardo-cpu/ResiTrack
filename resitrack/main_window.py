@@ -728,7 +728,8 @@ class FilterProxy(QSortFilterProxyModel):
                 str(d.get(k) or "")
                 for k in (
                     "buyer_username", "order_sn", "resi", "courier",
-                    "recipient_name", "city", "product", "order_status", "status",
+                    "recipient_name", "recipient_phone", "recipient_address", "city",
+                    "product", "order_status", "status",
                     "cancel_by", "cancel_reason", "payment_method", "last_event",
                 )
             ).lower()
@@ -1779,8 +1780,19 @@ class MainWindow(QMainWindow):
         self.btn_import = QPushButton("Impor")
         self.btn_import.setObjectName("SecondaryBtn")
         self.btn_import.setCursor(Qt.PointingHandCursor)
-        self.btn_import.setToolTip("Impor file pesanan Shopee (.xlsx / .xls / .csv) — bisa pilih beberapa file sekaligus")
-        self.btn_import.clicked.connect(self.import_file)
+        self.btn_import.setToolTip("Impor pesanan Shopee atau lengkapi nama, no. HP & alamat customer dari Scalev")
+        self._import_menu = QMenu(self)
+        self._act_import_shopee = self._import_menu.addAction(
+            "Impor Pesanan Shopee (Excel / CSV)...", self.import_file
+        )
+        self._act_import_scalev = self._import_menu.addAction(
+            "Impor Customer Scalev (Nama, HP && Alamat)...", self.import_scalev
+        )
+        self._import_menu.addSeparator()
+        self._act_import_shopee_api = self._import_menu.addAction(
+            "Tarik dari Shopee API...", self.sync_shopee
+        )
+        self.btn_import.setMenu(self._import_menu)
 
         self.btn_batch_track = QPushButton("Lacak")
         self.btn_batch_track.setObjectName("SecondaryBtn")
@@ -1803,9 +1815,10 @@ class MainWindow(QMainWindow):
         self.btn_more = QPushButton()
         self.btn_more.setObjectName("IconBtn")
         self.btn_more.setCursor(Qt.PointingHandCursor)
-        self.btn_more.setToolTip("Opsi lainnya (Shopee API, Ekspor CSV, Hapus Semua)")
+        self.btn_more.setToolTip("Opsi lainnya (Shopee API, Scalev, Ekspor CSV, Hapus Semua)")
         self._more_menu = QMenu(self)
         self._act_shopee = self._more_menu.addAction("Tarik dari Shopee API", self.sync_shopee)
+        self._act_scalev = self._more_menu.addAction("Impor Customer Scalev (Nama, HP && Alamat)", self.import_scalev)
         self._act_export = self._more_menu.addAction("Ekspor ke CSV", self.export)
         self._act_template = self._more_menu.addAction("Unduh Template CSV", self.save_template)
         self._more_menu.addSeparator()
@@ -2378,8 +2391,9 @@ class MainWindow(QMainWindow):
 
         row_dup_map = duplicate_resi_map(rows)
         for d in rows:
-            d["_dup_count"] = len(row_dup_map.get(d["resi"], []))
-            d["_dup_key"] = recipient_dup_key(d)
+            peers = row_dup_map.get(d["resi"], [])
+            d["_dup_count"] = len(peers)
+            d["_dup_key"] = recipient_dup_key(peers[0]) if peers else recipient_dup_key(d)
 
         if not self.show_archived and self.active_status_filter == FILTER_DUPLICATE:
             rows.sort(key=lambda d: (d.get("_dup_key") or "", d.get("created_at") or "", d.get("resi") or ""))
@@ -2763,6 +2777,16 @@ class MainWindow(QMainWindow):
         if paths:
             self._import_paths(paths)
 
+    def import_scalev(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Pilih File Export Scalev (Lengkapi Nama, No. HP & Alamat)",
+            "",
+            "File Export Scalev (*.csv *.xlsx *.xls *.txt);;Semua File (*.*)",
+        )
+        if paths:
+            self._import_scalev_paths(paths)
+
     def _import_path(self, path: str):
         self._import_paths([path])
 
@@ -2771,13 +2795,25 @@ class MainWindow(QMainWindow):
         if not clean_paths:
             return
 
+        shopee_paths: list[str] = []
+        scalev_paths: list[str] = []
+        for p in clean_paths:
+            if importer.is_scalev_file(p):
+                scalev_paths.append(p)
+            else:
+                shopee_paths.append(p)
+
+        if scalev_paths and not shopee_paths:
+            self._import_scalev_paths(scalev_paths)
+            return
+
         total_new = total_upd = total_dup = 0
         files_ok = 0
         changed_resis: set[str] = set()
         all_warns: list[str] = []
         file_errors: list[str] = []
 
-        for path in clean_paths:
+        for path in shopee_paths:
             fname = Path(path).name
             try:
                 recs, warns = importer.parse_file(path)
@@ -2786,7 +2822,7 @@ class MainWindow(QMainWindow):
                 continue
             files_ok += 1
             for w in warns:
-                msg = f"[{fname}] {w}" if len(clean_paths) > 1 else w
+                msg = f"[{fname}] {w}" if len(shopee_paths) > 1 else w
                 if msg not in all_warns:
                     all_warns.append(msg)
             for rec in recs:
@@ -2801,17 +2837,17 @@ class MainWindow(QMainWindow):
                 else:
                     total_dup += 1
 
-        if files_ok == 0 and file_errors:
+        if files_ok == 0 and file_errors and not scalev_paths:
             QMessageBox.critical(self, "Gagal Membaca File", "File tidak dapat dibaca:\n\n" + "\n".join(file_errors))
             return
 
         self.reload()
-        prefix = f"Impor {files_ok} file selesai" if len(clean_paths) > 1 else "Impor selesai"
-        if total_new == 0 and total_upd == 0 and total_dup > 0 and not file_errors:
+        prefix = f"Impor {files_ok} file selesai" if len(shopee_paths) > 1 else "Impor selesai"
+        if total_new == 0 and total_upd == 0 and total_dup > 0 and not file_errors and not scalev_paths:
             summary = f"Semua {total_dup} pesanan sudah ada di daftar (dilewati otomatis agar tidak dobel)."
             self.statusBar().showMessage(summary)
             QMessageBox.information(self, "Data Sudah Ada", summary)
-        else:
+        elif shopee_paths:
             parts = []
             if total_new:
                 parts.append(f"{total_new} baru")
@@ -2825,11 +2861,79 @@ class MainWindow(QMainWindow):
             if notes:
                 QMessageBox.warning(self, "Catatan Impor", summary + "\n\n" + "\n".join(notes))
 
+        if scalev_paths:
+            self._import_scalev_paths(scalev_paths)
+
         # Auto-sync active untracked orders from changed imports seamlessly
         if changed_resis and self._batch_worker is None:
             to_track = [r for r in self.db.stale_active_resis(max_age_minutes=60) if r["resi"] in changed_resis]
             if to_track:
                 self.track_rows(to_track, auto=True)
+
+    def _import_scalev_paths(self, paths: list[str], silent: bool = False):
+        clean_paths = [str(p) for p in paths if str(p).strip()]
+        if not clean_paths:
+            return
+
+        all_recs: list[dict] = []
+        file_errors: list[str] = []
+        parse_stats = {"skipped_no_resi": 0, "skipped_unshipped": 0}
+        files_ok = 0
+
+        for path in clean_paths:
+            fname = Path(path).name
+            try:
+                recs, p_stats, _warns = importer.parse_scalev_file(path)
+            except Exception as e:
+                file_errors.append(f"• {fname}: {e}")
+                continue
+            files_ok += 1
+            all_recs.extend(recs)
+            parse_stats["skipped_no_resi"] += p_stats.get("skipped_no_resi", 0)
+            parse_stats["skipped_unshipped"] += p_stats.get("skipped_unshipped", 0)
+
+        if files_ok == 0 and file_errors:
+            if not silent:
+                QMessageBox.critical(
+                    self, "Gagal Membaca File Scalev", "File Scalev tidak dapat dibaca:\n\n" + "\n".join(file_errors)
+                )
+            return
+
+        res = self.db.enrich_from_scalev(all_recs)
+        if res["updated"] > 0:
+            self.reload()
+
+        parts: list[str] = []
+        if res["updated"]:
+            parts.append(f"{res['updated']} data customer dilengkapi")
+        if res["unchanged"]:
+            parts.append(f"{res['unchanged']} sudah sesuai")
+        skipped_total = (
+            res["not_found"]
+            + res["unshipped"]
+            + parse_stats["skipped_no_resi"]
+            + parse_stats["skipped_unshipped"]
+        )
+        if skipped_total:
+            parts.append(f"{skipped_total} bukan Shopee/belum dikirim dilewati")
+        if res["mismatch"]:
+            parts.append(f"{res['mismatch']} inisial/2 digit HP tidak cocok")
+
+        prefix = f"Impor Scalev ({files_ok} file)" if files_ok > 1 else "Impor Scalev"
+        summary = f"{prefix}: {', '.join(parts)}." if parts else f"{prefix}: tidak ada data cocok."
+        self.statusBar().showMessage(summary)
+
+        if not silent:
+            notes = list(file_errors)
+            if res["mismatch_resis"]:
+                sample = ", ".join(res["mismatch_resis"][:8])
+                if len(res["mismatch_resis"]) > 8:
+                    sample += f" (+{len(res['mismatch_resis']) - 8} lainnya)"
+                notes.append(f"Inisial nama & 2 digit akhir HP tidak cocok untuk resi: {sample}")
+            if notes:
+                QMessageBox.warning(self, "Catatan Impor Scalev", summary + "\n\n" + "\n".join(notes))
+            elif res["updated"] == 0 and res["unchanged"] == 0:
+                QMessageBox.information(self, "Tidak Ada Resi Cocok", summary)
 
     def _shopee(self, settings=None):
         def persist(s):
