@@ -98,8 +98,8 @@ if sys.platform == "darwin":
         info_plist={
             "CFBundleName": "ResiTrack",
             "CFBundleDisplayName": "ResiTrack",
-            "CFBundleShortVersionString": "1.1.5",
-            "CFBundleVersion": "1.1.5",
+            "CFBundleShortVersionString": "1.1.6",
+            "CFBundleVersion": "1.1.6",
             "NSHighResolutionCapable": True,
         },
     )

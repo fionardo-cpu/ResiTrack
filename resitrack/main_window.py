@@ -224,6 +224,27 @@ class BuyerCellDelegate(_BaseRowDelegate):
 
 class ResiCellDelegate(_BaseRowDelegate):
     @staticmethod
+    def sub_label_text(row_dict: dict, rem_w: int = 999, fm: QFontMetrics | None = None) -> str:
+        """Return price + order creation time (e.g. 'Rp45.000 · 29 Nov 2026, 10:40') for Resi & Kurir subline."""
+        tp = int(row_dict.get("total_payment") or 0)
+        price = format_idr(tp) if tp > 0 else ""
+        t_full = format_order_time(row_dict, "full")
+        if not t_full:
+            return price
+        t_compact = format_order_time(row_dict, "compact")
+        t_date = format_order_time(row_dict, "date")
+        candidates = [
+            f"{price} · {t}" if price else t
+            for t in (t_full, t_compact, t_date)
+        ]
+        if fm is None:
+            return candidates[0]
+        for cand in candidates:
+            if fm.horizontalAdvance(cand) <= rem_w:
+                return cand
+        return fm.elidedText(candidates[-1], Qt.ElideRight, rem_w)
+
+    @staticmethod
     def copy_button_rect(cell_rect: QRect, resi: str) -> QRect:
         """Compute hit/paint rect for inline copy button right beside monospace resi text."""
         if not resi or resi == "-":
@@ -248,7 +269,6 @@ class ResiCellDelegate(_BaseRowDelegate):
         r = option.rect.adjusted(10, 10, -10, -10)
         resi = d.get("resi") or "-"
         courier = (d.get("courier") or "").upper()
-        shop_st = format_shopee_status(d) or "Shopee"
 
         # Top line: monospace resi + subtle inline copy button
         f_resi = QFont("Consolas", 9.5, QFont.DemiBold)
@@ -273,7 +293,7 @@ class ResiCellDelegate(_BaseRowDelegate):
             pm = svg_pixmap(icon_name, icon_col, 13)
             painter.drawPixmap(btn_rect.left() + 3, btn_rect.top() + 3, pm)
 
-        # Bottom line: courier micro-tag + payment micro-tag + total / Shopee status
+        # Bottom line: courier micro-tag + payment micro-tag + total / order creation time
         x = r.left()
         y_bot = r.top() + 22
         if courier:
@@ -310,25 +330,19 @@ class ResiCellDelegate(_BaseRowDelegate):
             painter.drawText(ptag_rect, Qt.AlignCenter, pm_lbl)
             x += pw + 6
 
-        tp = int(d.get("total_payment") or 0)
-        sub_label = f"{format_idr(tp)} · {shop_st}" if tp > 0 else shop_st
         f_sub = QFont(option.font)
         f_sub.setPointSize(8.5)
         painter.setFont(f_sub)
         painter.setPen(QColor(t["text_muted"]))
         rem_w = max(10, r.right() - x)
         fm_s = QFontMetrics(f_sub)
-        painter.drawText(x, y_bot, rem_w, 17, Qt.AlignLeft | Qt.AlignVCenter,
-                         fm_s.elidedText(sub_label, Qt.ElideRight, rem_w))
+        sub_label = self.sub_label_text(d, rem_w, fm_s)
+        if sub_label:
+            painter.drawText(x, y_bot, rem_w, 17, Qt.AlignLeft | Qt.AlignVCenter, sub_label)
         painter.restore()
 
 
 class StatusPillDelegate(_BaseRowDelegate):
-    @staticmethod
-    def order_time_text(row_dict: dict, mode: str = "full") -> str:
-        """Return formatted order creation date/time subtext for the Status cell."""
-        return format_order_time(row_dict, mode=mode)
-
     @staticmethod
     def dup_badge_rect(cell_rect: QRect, row_dict: dict, status: str, base_font: QFont) -> QRect:
         """Compute exact hit/paint rect for clickable 'Duplikat · Nx' badge inside the Status column."""
@@ -377,8 +391,7 @@ class StatusPillDelegate(_BaseRowDelegate):
         is_rts = status in RTS_STATUSES
         dup_cnt = int(d.get("_dup_count") or 0)
         is_dup = dup_cnt >= 2
-        time_full = self.order_time_text(d, "full")
-        two_line = is_rts or is_dup or bool(time_full)
+        two_line = is_rts or is_dup
         text_w = fm.horizontalAdvance(short_lbl)
         pill_w = min(option.rect.width() - 12, text_w + 32)
         pill_h = 24 if two_line else 26
@@ -404,9 +417,9 @@ class StatusPillDelegate(_BaseRowDelegate):
                          fm.elidedText(short_lbl, Qt.ElideRight, txt_rect.width()))
 
         if two_line:
-            x_cur = px + 4
-            y_sub = py + pill_h + 3
             if is_rts:
+                x_sub = px + 4
+                y_sub = py + pill_h + 3
                 lc = row_lifecycle(d)
                 lc_lbl = "Selesai" if lc == CAT_FINISHED else "Berjalan"
                 f_sub = QFont(option.font)
@@ -414,9 +427,8 @@ class StatusPillDelegate(_BaseRowDelegate):
                 f_sub.setBold(lc == CAT_ACTIVE)
                 painter.setFont(f_sub)
                 painter.setPen(QColor(t["text_muted"] if lc == CAT_FINISHED else t["text_secondary"]))
-                painter.drawText(x_cur, y_sub, option.rect.width() - 16, 15,
+                painter.drawText(x_sub, y_sub, option.rect.width() - 16, 15,
                                  Qt.AlignLeft | Qt.AlignVCenter, lc_lbl)
-                x_cur += QFontMetrics(f_sub).horizontalAdvance(lc_lbl) + 6
 
             dup_rect = self.dup_badge_rect(option.rect, d, status, option.font)
             if not dup_rect.isEmpty():
@@ -434,30 +446,6 @@ class StatusPillDelegate(_BaseRowDelegate):
                 painter.setPen(QColor(d_fg))
                 painter.drawText(dup_rect, Qt.AlignCenter,
                                  fm_dup.elidedText(dup_lbl, Qt.ElideRight, dup_rect.width() - 6))
-                x_cur = dup_rect.right() + 6
-
-            if time_full:
-                rem_w = option.rect.right() - 8 - x_cur
-                if rem_w >= 26:
-                    f_time = QFont(option.font)
-                    f_time.setPointSizeF(8.5 if (not is_rts and not is_dup) else 7.8)
-                    fm_t = QFontMetrics(f_time)
-                    prefix = "· " if (is_rts and not is_dup) else ""
-                    candidates = [
-                        prefix + time_full,
-                        prefix + self.order_time_text(d, "compact"),
-                        prefix + self.order_time_text(d, "date"),
-                    ]
-                    chosen = ""
-                    for cand in candidates:
-                        if fm_t.horizontalAdvance(cand) <= rem_w:
-                            chosen = cand
-                            break
-                    if not chosen:
-                        chosen = fm_t.elidedText(candidates[-1], Qt.ElideRight, rem_w)
-                    painter.setFont(f_time)
-                    painter.setPen(QColor(t["text_muted"]))
-                    painter.drawText(x_cur, y_sub, rem_w, 16, Qt.AlignLeft | Qt.AlignVCenter, chosen)
         painter.restore()
 
 
@@ -2004,8 +1992,8 @@ class MainWindow(QMainWindow):
         hh.setSectionResizeMode(COL["status"], QHeaderView.Fixed)
         hh.setSectionResizeMode(COL["event"], QHeaderView.Stretch)
         self.table.setColumnWidth(COL["buyer"], 176)
-        self.table.setColumnWidth(COL["resi"], 244)
-        self.table.setColumnWidth(COL["status"], 184)
+        self.table.setColumnWidth(COL["resi"], 268)
+        self.table.setColumnWidth(COL["status"], 166)
         self.table.sortByColumn(-1, Qt.AscendingOrder)
 
         self._dup_group_resis: set[str] = set()

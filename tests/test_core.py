@@ -2807,26 +2807,46 @@ def test_order_date_sorting_and_status_cell_timestamp():
                 ordered_resis = [win.proxy.index(i, 0).data(mw_mod.Qt.UserRole) for i in range(win.proxy.rowCount())]
                 assert ordered_resis == ["SPX_NEW", "SPX_MID", "SPX_OLD"]
 
-                # StatusPillDelegate order_time_text & paint across normal, RTS, dup, RTS+dup cells
+                # ResiCellDelegate sub_label_text shows price + order creation time (NO redundant status text)
+                del_resi = win._delegates[mw_mod.COL["resi"]]
                 del_status = win._delegates[mw_mod.COL["status"]]
-                assert del_status.order_time_text(row_full, "full") == "29 Nov 2026, 10:40"
+                sub_paid = del_resi.sub_label_text({
+                    "total_payment": 45000,
+                    "order_date": "2026-11-29 10:40",
+                    "order_status": "SHIPPED",
+                })
+                assert sub_paid == "Rp45.000 · 29 Nov 2026, 10:40"
+                assert "SHIPPED" not in sub_paid and "Dalam Perjalanan" not in sub_paid
+                assert del_resi.sub_label_text({
+                    "total_payment": 0,
+                    "order_date": "2026-11-29 10:40",
+                    "order_status": "SHIPPED",
+                }) == "29 Nov 2026, 10:40"
 
-                cell = QRect(0, 0, 184, 60)
+                cell_resi = QRect(0, 0, 268, 60)
+                cell_status = QRect(0, 0, 166, 60)
                 dup_rect = mw_mod.StatusPillDelegate.dup_badge_rect(
-                    cell, {"_dup_count": 3, "order_date": "2026-11-29 10:40"}, ST_RTS_BALSIS, win.table.font()
+                    cell_status, {"_dup_count": 3, "order_date": "2026-11-29 10:40"}, ST_RTS_BALSIS, win.table.font()
                 )
-                assert not dup_rect.isEmpty() and cell.contains(dup_rect)
+                assert not dup_rect.isEmpty() and cell_status.contains(dup_rect)
 
-                pm = QPixmap(184, 60)
-                opt = QStyleOptionViewItem()
-                opt.rect = cell
-                opt.font = win.table.font()
-                painter = QPainter(pm)
+                pm_r = QPixmap(268, 60)
+                pm_s = QPixmap(166, 60)
+                opt_r = QStyleOptionViewItem()
+                opt_r.rect = cell_resi
+                opt_r.font = win.table.font()
+                opt_s = QStyleOptionViewItem()
+                opt_s.rect = cell_status
+                opt_s.font = win.table.font()
+                p_r = QPainter(pm_r)
+                p_s = QPainter(pm_s)
                 try:
                     for row_idx in range(win.proxy.rowCount()):
-                        del_status.paint(painter, opt, win.proxy.index(row_idx, mw_mod.COL["status"]))
+                        del_resi.paint(p_r, opt_r, win.proxy.index(row_idx, mw_mod.COL["resi"]))
+                        del_status.paint(p_s, opt_s, win.proxy.index(row_idx, mw_mod.COL["status"]))
                 finally:
-                    painter.end()
+                    p_r.end()
+                    p_s.end()
             finally:
                 win.close()
                 win.db.close()
