@@ -3216,6 +3216,8 @@ class MainWindow(QMainWindow):
             and (manual or self.settings.get("scalev_auto_sync_enabled", True))
         )
 
+        full_scalev = bool(manual or force_lookback_hours >= 24)
+
         def _finish_without_shopee():
             next_track = (
                 lambda: self.track_rows(self.db.sync_queue_resis(include_all_active=True), auto=not manual)
@@ -3223,8 +3225,8 @@ class MainWindow(QMainWindow):
             if scl_enabled:
                 scl_days = max(1, int(self.settings.get("scalev_sync_days", 30) or 30))
                 self._run_scalev_sync(
-                    days=scl_days if manual else min(7, scl_days),
-                    max_pages=40 if manual else 8,
+                    days=scl_days if full_scalev else min(7, scl_days),
+                    max_pages=40 if full_scalev else 8,
                     auto=not manual,
                     on_complete=next_track,
                 )
@@ -3280,7 +3282,7 @@ class MainWindow(QMainWindow):
             def _trigger_track():
                 if chain_track:
                     q_rows = self.db.sync_queue_resis(
-                        max_age_minutes=60,
+                        max_age_minutes=int(self.settings.get("auto_refresh_minutes", 15) or 15),
                         include_all_active=manual,
                     )
                     if q_rows:
@@ -3304,8 +3306,8 @@ class MainWindow(QMainWindow):
             if scl_enabled:
                 scl_days = max(1, int(self.settings.get("scalev_sync_days", 30) or 30))
                 self._run_scalev_sync(
-                    days=scl_days if manual else min(7, scl_days),
-                    max_pages=40 if manual else 8,
+                    days=scl_days if full_scalev else min(7, scl_days),
+                    max_pages=40 if full_scalev else 8,
                     auto=not manual,
                     on_complete=_trigger_track,
                 )

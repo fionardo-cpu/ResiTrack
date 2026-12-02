@@ -3274,6 +3274,47 @@ def test_scalev_api_client_worker_and_unified_realtime_sync():
         assert recs[1]["resi"] == "SPX_NUR_REPLACE"
         assert len(fb) == 2
 
+    order_calls = [c for c in calls if c[0].endswith("/v3/orders")]
+    assert order_calls and all(
+        c[1].get("columns") == ScalevClient.ORDER_LIST_COLUMNS for c in order_calls
+    )
+    assert all(tok in ScalevClient.ORDER_LIST_COLUMNS for tok in ("shipment_receipt", "destination_address", "shipment_status"))
+
+    # Real Scalev v3 payload shape (top-level shipment_receipt + shipment_status=None + status='shipped') & last_updated_at cutoff
+    cutoff_calls = []
+
+    def fake_cutoff_get(url, params=None, headers=None, timeout=25):
+        cutoff_calls.append(dict(params or {}))
+        if not (params or {}).get("next_cursor"):
+            return _resp(200, {
+                "data": [{
+                    "order_id": "261201HTDRTDF",
+                    "status": "shipped",
+                    "shipment_status": None,
+                    "shipment_receipt": "SPXID06609397256C",
+                    "last_updated_at": "2020-01-01T00:00:00Z",
+                    "destination_address": {
+                        "name": "Eko Pranata",
+                        "phone": "6285381846060",
+                        "address": "Kantor notaris Eko Pranata P3rsu Jalan Lintas Sumatera 21462 kecamatan Bilah Hulu",
+                        "subdistrict": "Bilah Hulu",
+                        "city": "Kabupaten Labuhan Batu",
+                        "province": "Sumatera Utara",
+                    },
+                }],
+                "has_next": True,
+                "next_cursor": "SHOULD_NOT_FETCH_PAGE_2",
+            })
+        raise AssertionError("Should stop on last_updated_at < cutoff_ts before page 2")
+
+    with mock.patch.object(sc.http, "get", side_effect=fake_cutoff_get):
+        recs_cut, _ = sc.sync(days=30, max_pages=10)
+        assert len(cutoff_calls) == 1
+        assert cutoff_calls[0].get("columns") == ScalevClient.ORDER_LIST_COLUMNS
+        assert recs_cut[0]["resi"] == "SPXID06609397256C"
+        assert recs_cut[0]["shipment_status"] == "shipped"
+        assert recs_cut[0]["city"] == "Kabupaten Labuhan Batu, Sumatera Utara"
+
     # 404 on /v3/orders triggers /v3/me -> /v3/businesses/{b_uid}/orders fallback automatically
     sc_fb = ScalevClient({"scalev_api_key": "sk_biz_fallback"})
 

@@ -62,6 +62,7 @@ class ScalevClient:
     """Read-only Scalev Open API v3 client using Bearer token (`order:list`, `order:read`)."""
 
     DEFAULT_HOST = "https://api.scalev.com"
+    ORDER_LIST_COLUMNS = "shipment_receipt,destination_address,shipment_status"
 
     def __init__(self, settings: dict):
         self.s = settings
@@ -177,7 +178,7 @@ class ScalevClient:
     def test_connection(self) -> str:
         """Verify API key & read access and return human-readable status."""
         self._resolved_orders_path = ""
-        resp = self._get_orders_page({"page_size": 1})
+        resp = self._get_orders_page({"page_size": 1, "columns": self.ORDER_LIST_COLUMNS})
         items, _hn, _nc = self._unpack_page(resp)
         _uid, b_name = self._resolve_business_info()
         label = b_name or (f"{len(items)} sampel order terbaca" if items else "order:list aktif")
@@ -191,7 +192,7 @@ class ScalevClient:
         seen_cursors: set[str] = set()
 
         for page in range(1, max(1, int(max_pages)) + 1):
-            params: dict[str, Any] = {"page_size": 25}
+            params: dict[str, Any] = {"page_size": 25, "columns": self.ORDER_LIST_COLUMNS}
             if cursor:
                 params["next_cursor"] = cursor
             if progress:
@@ -206,7 +207,8 @@ class ScalevClient:
                 page_ts = [
                     ts for ts in (
                         _parse_iso_ts(
-                            o.get("updated_at")
+                            o.get("last_updated_at")
+                            or o.get("updated_at")
                             or o.get("created_at")
                             or o.get("draft_time")
                             or o.get("shipped_time")
