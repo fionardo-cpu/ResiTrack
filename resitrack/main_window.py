@@ -2924,6 +2924,7 @@ class MainWindow(QMainWindow):
             return
 
         all_recs: list[dict] = []
+        all_fallback: list[dict] = []
         file_errors: list[str] = []
         parse_stats = {"skipped_no_resi": 0, "skipped_unshipped": 0}
         files_ok = 0
@@ -2931,12 +2932,13 @@ class MainWindow(QMainWindow):
         for path in clean_paths:
             fname = Path(path).name
             try:
-                recs, p_stats, _warns = importer.parse_scalev_file(path)
+                recs, fb_recs, p_stats, _warns = importer.parse_scalev_with_fallback(path)
             except Exception as e:
                 file_errors.append(f"• {fname}: {e}")
                 continue
             files_ok += 1
             all_recs.extend(recs)
+            all_fallback.extend(fb_recs)
             parse_stats["skipped_no_resi"] += p_stats.get("skipped_no_resi", 0)
             parse_stats["skipped_unshipped"] += p_stats.get("skipped_unshipped", 0)
 
@@ -2947,13 +2949,16 @@ class MainWindow(QMainWindow):
                 )
             return
 
-        res = self.db.enrich_from_scalev(all_recs)
+        res = self.db.enrich_from_scalev(all_recs, fallback_candidates=all_fallback)
         if res["updated"] > 0:
             self.reload()
 
         parts: list[str] = []
         if res["updated"]:
-            parts.append(f"{res['updated']} data customer dilengkapi")
+            if res.get("fallback_updated"):
+                parts.append(f"{res['updated']} data customer dilengkapi ({res['fallback_updated']} via inisial+HP)")
+            else:
+                parts.append(f"{res['updated']} data customer dilengkapi")
         if res["unchanged"]:
             parts.append(f"{res['unchanged']} sudah sesuai")
         skipped_total = (
@@ -2966,6 +2971,8 @@ class MainWindow(QMainWindow):
             parts.append(f"{skipped_total} bukan Shopee/belum dikirim dilewati")
         if res["mismatch"]:
             parts.append(f"{res['mismatch']} inisial/2 digit HP tidak cocok")
+        if res.get("ambiguous"):
+            parts.append(f"{res['ambiguous']} dilewati (ambigu)")
 
         prefix = f"Impor Scalev ({files_ok} file)" if files_ok > 1 else "Impor Scalev"
         summary = f"{prefix}: {', '.join(parts)}." if parts else f"{prefix}: tidak ada data cocok."

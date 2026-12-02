@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 from datetime import datetime, timedelta
@@ -27,6 +28,7 @@ from .models import (
     merge_products,
     resolve_overall_status,
     row_lifecycle,
+    scalev_identity_fallback_match,
     scalev_matches_masked,
 )
 
@@ -277,6 +279,8 @@ class DB:
 
         self.conn.commit()
         self._deduplicate_existing()
+        if self._enrich_masked_by_identity_unlocked()["updated"] > 0:
+            self.conn.commit()
 
     def _merge_row_pair_updates(self, keeper, dup_rows: list) -> dict[str, Any]:
         """Compute merged column updates on keeper from one or more duplicate rows."""
@@ -671,14 +675,128 @@ class DB:
             row = self.conn.execute("SELECT COUNT(*) as cnt FROM shipments WHERE archived=1").fetchone()
             return int(row["cnt"]) if row else 0
 
-    def enrich_from_scalev(self, records: list[dict]) -> dict[str, Any]:
-        """Enrich recipient_name, recipient_phone, recipient_address & blank city on existing shipped orders matching resi.
+    def _enrich_masked_by_identity_unlocked(
+        self, extra_candidates: list[dict] | None = None
+    ) -> dict[str, Any]:
+        """Unmask remaining masked rows without a resi link using strict unique identity matching."""
+        pool: dict[tuple[str, str], dict[str, str]] = {}
 
-        Never inserts new orders not already in Shopee DB, skips pre-pickup/unshipped rows,
-        and verifies masked name initials / last 2 phone digits when present.
+        def _add_candidate(rec: dict) -> None:
+            rn = re.sub(r"\s+", " ", str(rec.get("recipient_name") or "")).strip()
+            rp = str(rec.get("recipient_phone") or "").strip()
+            ra = str(rec.get("recipient_address") or "").strip()
+            rc = str(rec.get("city") or "").strip()
+            if not rn or not rp or "*" in rn or "*" in rp or is_masked_blank(rn) or is_masked_blank(rp):
+                return
+            dg = re.sub(r"\D", "", rp)
+            if dg.startswith("628") and len(dg) >= 10:
+                dg = "0" + dg[2:]
+            if len(dg) < 2:
+                return
+            key = (rn.lower(), dg)
+            cur = pool.get(key)
+            if cur is None:
+                pool[key] = {
+                    "recipient_name": rn,
+                    "recipient_phone": dg or rp,
+                    "recipient_address": "" if is_masked_blank(ra) else ra,
+                    "city": "" if is_masked_blank(rc) else rc,
+                }
+            else:
+                if ra and not is_masked_blank(ra) and not cur["recipient_address"]:
+                    cur["recipient_address"] = ra
+                if rc and not is_masked_blank(rc) and not cur["city"]:
+                    cur["city"] = rc
+
+        unmasked_rows = self.conn.execute(
+            "SELECT recipient_name, recipient_phone, recipient_address, city FROM shipments "
+            "WHERE TRIM(recipient_name) != '' AND recipient_name NOT LIKE '%*%' "
+            "AND TRIM(recipient_phone) != '' AND recipient_phone NOT LIKE '%*%'"
+        ).fetchall()
+        for ur in unmasked_rows:
+            _add_candidate(dict(ur))
+        for ec in extra_candidates or []:
+            _add_candidate(ec)
+
+        stats: dict[str, Any] = {"updated": 0, "ambiguous": 0, "updated_resis": []}
+        if not pool:
+            return stats
+
+        masked_rows = self.conn.execute(
+            "SELECT * FROM shipments WHERE recipient_name LIKE '%*%' OR recipient_phone LIKE '%*%'"
+        ).fetchall()
+        for row in masked_rows:
+            row_st = (row["status"] or "").strip()
+            if row_st == ST_PENDING:
+                continue
+            ex_name = (row["recipient_name"] or "").strip()
+            ex_phone = (row["recipient_phone"] or "").strip()
+            ex_addr = (row["recipient_address"] or "").strip()
+            ex_city = (row["city"] or "").strip()
+            if is_masked_blank(ex_name) or is_masked_blank(ex_phone):
+                continue
+
+            matched: list[dict[str, str]] = []
+            for cand in pool.values():
+                if scalev_identity_fallback_match(
+                    cand["recipient_name"],
+                    cand["recipient_phone"],
+                    ex_name,
+                    ex_phone,
+                    cand["city"],
+                    ex_city,
+                ):
+                    matched.append(cand)
+                    if len(matched) > 1:
+                        break
+
+            if len(matched) == 0:
+                continue
+            if len(matched) > 1:
+                stats["ambiguous"] += 1
+                continue
+
+            cand = matched[0]
+            changes: dict[str, str] = {}
+            for col in ("recipient_name", "recipient_phone", "recipient_address", "city"):
+                in_val = cand.get(col) or ""
+                ex_val = (row[col] or "").strip()
+                needs = (not ex_val) or is_masked_blank(ex_val) or ("*" in ex_val)
+                if in_val and needs and in_val != ex_val:
+                    changes[col] = in_val
+            if changes:
+                sets = ",".join(f"{k}=?" for k in changes)
+                self.conn.execute(
+                    f"UPDATE shipments SET {sets} WHERE id=?",
+                    (*changes.values(), row["id"]),
+                )
+                stats["updated"] += 1
+                stats["updated_resis"].append(str(row["resi"] or ""))
+        return stats
+
+    def enrich_masked_by_identity(
+        self, extra_candidates: list[dict] | None = None
+    ) -> dict[str, Any]:
+        """Thread-safe wrapper for strict unique identity fallback enrichment."""
+        with self._lock:
+            res = self._enrich_masked_by_identity_unlocked(extra_candidates)
+            if res["updated"] > 0:
+                self.conn.commit()
+            return res
+
+    def enrich_from_scalev(
+        self, records: list[dict], fallback_candidates: list[dict] | None = None
+    ) -> dict[str, Any]:
+        """Enrich recipient_name, recipient_phone, recipient_address & blank city on existing orders.
+
+        Layer 1 matches shipped orders strictly by normalized resi.
+        Layer 2 runs guarded identity fallback (initials + last 2 phone digits + star-length + city
+        + unique customer check) for canceled / replaced-resi rows without a Scalev resi link.
         """
         stats: dict[str, Any] = {
             "updated": 0,
+            "fallback_updated": 0,
+            "ambiguous": 0,
             "unchanged": 0,
             "not_found": 0,
             "unshipped": 0,
@@ -686,11 +804,11 @@ class DB:
             "mismatch_resis": [],
             "updated_resis": [],
         }
-        if not records:
+        if not records and not fallback_candidates:
             return stats
 
         with self._lock:
-            for rec in records:
+            for rec in records or []:
                 resi = _norm_resi_key(rec.get("resi") or "")
                 if not resi or resi.startswith("ORDER-"):
                     continue
@@ -762,6 +880,15 @@ class DB:
                 )
                 stats["updated"] += 1
                 stats["updated_resis"].append(row_resi)
+
+            fb = self._enrich_masked_by_identity_unlocked(
+                list(records or []) + list(fallback_candidates or [])
+            )
+            stats["fallback_updated"] = fb["updated"]
+            stats["ambiguous"] = fb["ambiguous"]
+            if fb["updated"]:
+                stats["updated"] += fb["updated"]
+                stats["updated_resis"].extend(fb["updated_resis"])
 
             if stats["updated"] > 0:
                 self.conn.commit()

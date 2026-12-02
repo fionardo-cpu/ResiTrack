@@ -859,8 +859,10 @@ def is_scalev_file(path: str | Path) -> bool:
     return False
 
 
-def parse_scalev_file(path: str | Path) -> tuple[list[dict], dict[str, int], list[str]]:
-    """Parse Scalev export (CSV/XLSX/XLS) returning (records, stats, warnings) for shipped resi enrichment."""
+def _parse_scalev_internal(
+    path: str | Path,
+) -> tuple[list[dict], list[dict], dict[str, int], list[str]]:
+    """Parse Scalev export returning (shipped_resi_records, fallback_customers, stats, warnings)."""
     sheets = _read_sheets(Path(path))
     if not sheets:
         raise ValueError("File Scalev kosong atau tidak berisi baris data.")
@@ -895,6 +897,33 @@ def parse_scalev_file(path: str | Path) -> tuple[list[dict], dict[str, int], lis
     }
     by_resi: dict[str, dict] = {}
     ordered_recs: list[dict] = []
+    fb_by_cust: dict[tuple[str, str], dict] = {}
+    fallback_customers: list[dict] = []
+
+    def _add_fallback(name: str, phone: str, full_addr: str, city_region: str) -> None:
+        if not (name and phone) or "*" in name or "*" in phone:
+            return
+        dg = re.sub(r"\D", "", phone)
+        if dg.startswith("628") and len(dg) >= 10:
+            dg = "0" + dg[2:]
+        if len(dg) < 2:
+            return
+        ck = (name.lower(), dg)
+        cur = fb_by_cust.get(ck)
+        if cur is None:
+            rec_fb = {
+                "recipient_name": name,
+                "recipient_phone": phone,
+                "recipient_address": full_addr,
+                "city": city_region,
+            }
+            fb_by_cust[ck] = rec_fb
+            fallback_customers.append(rec_fb)
+        else:
+            if full_addr and not cur["recipient_address"]:
+                cur["recipient_address"] = full_addr
+            if city_region and not cur["city"]:
+                cur["city"] = city_region
 
     for r in target_rows[header_idx + 1:]:
         def g(field: str) -> str:
@@ -908,6 +937,13 @@ def parse_scalev_file(path: str | Path) -> tuple[list[dict], dict[str, int], lis
             continue
 
         stats["total_rows"] += 1
+        name = re.sub(r"\s+", " ", g("recipient_name")).strip()
+        phone = _normalize_scalev_phone(g("recipient_phone"))
+        full_addr, city_region = _compose_scalev_address(
+            g("address"), g("subdistrict"), g("city"), g("province"), g("postal_code")
+        )
+        _add_fallback(name, phone, full_addr, city_region)
+
         resi = normalize_resi(raw_resi)
         if not resi or resi in ("-", "NONE", "NULL", "NAN", "0"):
             stats["skipped_no_resi"] += 1
@@ -925,11 +961,6 @@ def parse_scalev_file(path: str | Path) -> tuple[list[dict], dict[str, int], lis
                 stats["skipped_unshipped"] += 1
                 continue
 
-        name = re.sub(r"\s+", " ", g("recipient_name")).strip()
-        phone = _normalize_scalev_phone(g("recipient_phone"))
-        full_addr, city_region = _compose_scalev_address(
-            g("address"), g("subdistrict"), g("city"), g("province"), g("postal_code")
-        )
         if not (name or phone or full_addr or city_region):
             stats["skipped_empty"] += 1
             continue
@@ -963,6 +994,19 @@ def parse_scalev_file(path: str | Path) -> tuple[list[dict], dict[str, int], lis
     if stats["skipped_unshipped"]:
         warnings.append(f"{stats['skipped_unshipped']} baris Scalev berstatus belum dikirim dilewati.")
 
+    return ordered_recs, fallback_customers, stats, warnings
+
+
+def parse_scalev_with_fallback(
+    path: str | Path,
+) -> tuple[list[dict], list[dict], dict[str, int], list[str]]:
+    """Parse Scalev export returning (shipped_resi_records, fallback_customers, stats, warnings)."""
+    return _parse_scalev_internal(path)
+
+
+def parse_scalev_file(path: str | Path) -> tuple[list[dict], dict[str, int], list[str]]:
+    """Parse Scalev export (CSV/XLSX/XLS) returning (records, stats, warnings) for shipped resi enrichment."""
+    ordered_recs, _fallback, stats, warnings = _parse_scalev_internal(path)
     return ordered_recs, stats, warnings
 
 

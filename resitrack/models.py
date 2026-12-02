@@ -967,6 +967,62 @@ def scalev_matches_masked(
     return name_ok, phone_ok
 
 
+def city_matches(city_a: str, city_b: str) -> bool:
+    """Return True if two Indonesian Kota/Kabupaten strings refer to the same area (or either is blank)."""
+    if is_masked_blank(city_a) or is_masked_blank(city_b):
+        return True
+
+    def _key(c: str) -> str:
+        first = re.sub(r"\([^)]*\)", "", str(c).split(",")[0])
+        nk = _norm_area_token(first)
+        return re.sub(r"^(?:kota|kab)\s+", "", nk).strip()
+
+    ka = _key(city_a)
+    kb = _key(city_b)
+    if not ka or not kb:
+        return True
+    if ka == kb:
+        return True
+    return len(ka) >= 4 and len(kb) >= 4 and (ka in kb or kb in ka)
+
+
+def scalev_identity_fallback_match(
+    full_name: str,
+    full_phone: str,
+    existing_name: str,
+    existing_phone: str,
+    cand_city: str = "",
+    existing_city: str = "",
+) -> bool:
+    """Strict 4-guard fallback matcher for rows lacking a Shopee-Scalev resi link."""
+    en = (existing_name or "").strip()
+    ep = (existing_phone or "").strip()
+    if is_masked_blank(en) or is_masked_blank(ep) or ("*" not in en and "*" not in ep):
+        return False
+
+    fn = re.sub(r"\s+", " ", str(full_name or "")).strip()
+    fp = str(full_phone or "").strip()
+    if not fn or not fp or "*" in fn or "*" in fp:
+        return False
+
+    name_ok, phone_ok = scalev_matches_masked(fn, fp, en, ep)
+    if not (name_ok and phone_ok):
+        return False
+
+    if "*" in en:
+        stars = en.count("*")
+        if 1 <= stars <= 5 and len(fn) != len(en):
+            return False
+        if stars >= 6 and len(fn) < len(en):
+            return False
+
+    if not is_masked_blank(cand_city) and not is_masked_blank(existing_city):
+        if not city_matches(cand_city, existing_city):
+            return False
+
+    return True
+
+
 def recipient_dup_key(row: dict) -> str:
     """Normalized key for detecting orders sharing the same recipient name & phone (with city guard for masked PII)."""
     raw_name = (row.get("recipient_name") or "").strip()

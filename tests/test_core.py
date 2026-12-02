@@ -2909,6 +2909,158 @@ def test_standardized_shopee_status_labels():
         insp.close()
 
 
+def test_canceled_and_replaced_resi_identity_fallback_enrichment():
+    import resitrack.db as db_mod
+    from resitrack import importer
+    from resitrack.models import (
+        ST_CANCELED_BUYER,
+        ST_CANCELED_SYSTEM,
+        ST_PENDING,
+        city_matches,
+        scalev_identity_fallback_match,
+    )
+
+    # 1. city_matches handles KAB./KOTA, parenthetical province suffixes, and distinct cities
+    assert city_matches("KAB. BULUNGAN (BULONGAN), KALIMANTAN UTARA", "Kabupaten Bulungan, Kalimantan Utara") is True
+    assert city_matches("KOTA PANGKAL PINANG, BANGKA BELITUNG", "Pangkal Pinang, Kepulauan Bangka Belitung") is True
+    assert city_matches("KOTA PEKANBARU, RIAU", "KOTA BANDUNG, JAWA BARAT") is False
+
+    # 2. scalev_identity_fallback_match enforces initials + last 2 digits + star-length + city
+    assert scalev_identity_fallback_match(
+        "Nur Hidayat", "085263757855", "N******t", "******55",
+        "KOTA PEKANBARU, RIAU", "KOTA PEKANBARU, RIAU",
+    ) is True
+    # Star-length guard: 6 stars ('A******h', len 8) rejects 4-char 'Ateh' (same initials!), allows >=8
+    assert scalev_identity_fallback_match("Ateh", "081262420901", "A******h", "******01") is False
+    assert scalev_identity_fallback_match("Abdullah Fakih", "085727150001", "A******h", "******01") is True
+    # 3 stars ('A***h', len 5) matches 5-char 'Astih', rejects 8-char 'Asrullah'
+    assert scalev_identity_fallback_match("Astih", "081346299994", "A***h", "******94") is True
+    assert scalev_identity_fallback_match("Asrullah", "082311177794", "A***h", "******94") is False
+    # City guard rejects cross-city false match
+    assert scalev_identity_fallback_match(
+        "Dodo", "081272268623", "D**o", "******23",
+        "KOTA PANGKAL PINANG", "KOTA SURABAYA",
+    ) is False
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+
+        # 3. Strict 1-unique-customer ambiguity guard prevents any PII leak when 2+ candidates match without city
+        db_amb = db_mod.DB(tmp / "fb_ambig.db")
+        try:
+            db_amb.upsert({
+                "resi": "ORDER-AMB1", "courier": "SPX", "order_sn": "261108AMB001",
+                "buyer_username": "b_amb", "recipient_name": "D**o", "recipient_phone": "******23",
+                "city": "", "order_source": "csv", "order_status": "Batal", "status": ST_CANCELED_BUYER,
+            })
+            st_amb = db_amb.enrich_from_scalev([], fallback_candidates=[
+                {"recipient_name": "Dodo", "recipient_phone": "081272268623", "city": ""},
+                {"recipient_name": "Dito", "recipient_phone": "08111177223", "city": ""},
+            ])
+            assert st_amb["ambiguous"] == 1
+            assert st_amb["updated"] == 0
+            assert db_amb.get("ORDER-AMB1")["recipient_name"] == "D**o"
+        finally:
+            db_amb.close()
+
+        # 4. End-to-end: Scalev fallback pool unmasks canceled ORDER-... & replaced-resi rows,
+        # skips ST_PENDING, never inserts non-Shopee rows, AND DB._migrate heals peer rows on startup!
+        scalev_fb_csv = tmp / "scalev_fb.csv"
+        scalev_fb_csv.write_text(
+            "no;invoice;business_name;receipt;name;phone;address;subdistrict;city;province;postal_code;shipment_status\n"
+            "1;INV1;MasKo;#SPX_NEW_RESI;Dodo;6281272268623;Jl. Pahlawan No. 1;Rangkui;KOTA PANGKAL PINANG;BANGKA BELITUNG;;shipped\n"
+            "2;INV2;MasKo;;Dito;628111177223;Jl. Asia Afrika;Lengkong;KOTA BANDUNG;JAWA BARAT;;canceled\n"
+            "3;INV3;MasKo;#SPX_NUR_NEW;Nur Hidayat;6285263757855;Jl. Riau No. 9;Tampan;KOTA PEKANBARU;RIAU;;shipped\n"
+            "4;INV4;MasKo;#SPX_ONLY_SCALEV;Ghost Buyer;6289999999999;Jl. Luar No. 1;Coblong;KOTA BANDUNG;JAWA BARAT;;shipped\n",
+            encoding="utf-8",
+        )
+        recs, fb_pool, _p_stats, _w = importer.parse_scalev_with_fallback(scalev_fb_csv)
+        assert len(recs) == 3  # INV2 canceled skipped from Layer-1 resi records
+        assert len(fb_pool) == 4  # INV2 still included in Layer-2 identity pool
+
+        db_fb_path = tmp / "fb_e2e.db"
+        db_e2e = db_mod.DB(db_fb_path)
+        try:
+            # Canceled ORDER-... without resi link (city disambiguates Dodo vs Dito!)
+            db_e2e.upsert({
+                "resi": "ORDER-261108RN61G2QE", "courier": "SPX", "order_sn": "261108RN61G2QE",
+                "buyer_username": "b_dodo", "recipient_name": "D**o", "recipient_phone": "******23",
+                "city": "KOTA PANGKAL PINANG, BANGKA BELITUNG", "order_source": "csv",
+                "order_status": "Batal", "status": ST_CANCELED_BUYER,
+            })
+            # Replaced resi canceled order (old resi deleted in Scalev, new resi SPX_NUR_NEW exists in Scalev)
+            db_e2e.upsert({
+                "resi": "SHPE26112872ABA00328", "courier": "POS", "order_sn": "261128NURCANCEL",
+                "buyer_username": "resticobi", "recipient_name": "N******t", "recipient_phone": "******55",
+                "city": "KOTA PEKANBARU, RIAU", "order_source": "shopee_api",
+                "order_status": "CANCELLED", "cancel_by": "system", "status": ST_CANCELED_SYSTEM,
+            })
+            # Pre-pickup ST_PENDING order must NEVER be touched even if customer matches
+            db_e2e.upsert({
+                "resi": "SPX_PEND_1", "courier": "SPX", "order_sn": "261128PEND1",
+                "buyer_username": "b_pend", "recipient_name": "N******t", "recipient_phone": "******55",
+                "city": "KOTA PEKANBARU, RIAU", "order_source": "csv",
+                "order_status": "Perlu Dikirim", "status": ST_PENDING,
+            })
+            # Row with unmasked DB sibling (will be unmasked on next DB open / _migrate!)
+            db_e2e.upsert({
+                "resi": "SPX_FULL_PEK", "courier": "SPX", "order_sn": "261128SIBFULL",
+                "buyer_username": "b_sib", "recipient_name": "Herman Iskandar", "recipient_phone": "081284764223",
+                "city": "KAB. BOGOR, JAWA BARAT", "order_source": "csv", "order_status": "Selesai",
+            })
+            db_e2e.upsert({
+                "resi": "SPX_MASK_SIB", "courier": "SPX", "order_sn": "261128SIBMASK",
+                "buyer_username": "b_sib", "recipient_name": "H******r", "recipient_phone": "******23",
+                "city": "KAB. BOGOR, JAWA BARAT", "order_source": "csv", "order_status": "Batal",
+                "status": ST_CANCELED_BUYER,
+            })
+
+            st = db_e2e.enrich_from_scalev(recs, fallback_candidates=fb_pool)
+            assert st["fallback_updated"] == 3  # ORDER-... + SHPE... + SPX_MASK_SIB
+            assert len(db_e2e.all(True)) == 5  # Ghost Buyer NEVER inserted
+
+            r_dodo = db_e2e.get("ORDER-261108RN61G2QE")
+            assert r_dodo["recipient_name"] == "Dodo"
+            assert r_dodo["recipient_phone"] == "081272268623"
+            assert r_dodo["recipient_address"] == "Jl. Pahlawan No. 1, Rangkui"
+
+            r_nur = db_e2e.get("SHPE26112872ABA00328")
+            assert r_nur["recipient_name"] == "Nur Hidayat"
+            assert r_nur["recipient_phone"] == "085263757855"
+            assert r_nur["recipient_address"] == "Jl. Riau No. 9, Tampan"
+
+            assert db_e2e.get("SPX_PEND_1")["recipient_name"] == "N******t"  # ST_PENDING protected
+            assert db_e2e.get("SPX_MASK_SIB")["recipient_name"] == "Herman Iskandar"
+        finally:
+            db_e2e.close()
+
+        # Startup DB._migrate auto-heals masked sibling on existing DB without re-importing Scalev
+        db_mig_path = tmp / "fb_migrate.db"
+        db_m1 = db_mod.DB(db_mig_path)
+        try:
+            db_m1.upsert({
+                "resi": "SPX_SIB_LIVE", "courier": "SPX", "order_sn": "261129LIVE1",
+                "recipient_name": "Agung Prabowo", "recipient_phone": "085188949116",
+                "city": "KAB. KEEROM, PAPUA", "order_source": "csv", "order_status": "Selesai",
+            })
+            # Simulate legacy masked failed row inserted directly into SQLite
+            db_m1.conn.execute(
+                "INSERT INTO shipments (resi, courier, order_sn, recipient_name, recipient_phone, city, order_status, status) "
+                "VALUES ('SPX_LEGACY_MASK', 'SPX', '261129FAIL1', 'A******o', '******16', 'KAB. KEEROM, PAPUA', 'SHIPPED', 'Gagal - Balsis')"
+            )
+            db_m1.conn.commit()
+        finally:
+            db_m1.close()
+
+        db_m2 = db_mod.DB(db_mig_path)
+        try:
+            healed = db_m2.get("SPX_LEGACY_MASK")
+            assert healed["recipient_name"] == "Agung Prabowo"
+            assert healed["recipient_phone"] == "085188949116"
+        finally:
+            db_m2.close()
+
+
 if __name__ == "__main__":
     import gc
     from PySide6.QtWidgets import QApplication
