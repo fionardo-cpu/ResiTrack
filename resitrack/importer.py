@@ -14,6 +14,7 @@ from pathlib import Path
 
 from .couriers import detect_courier, normalize_resi
 from .models import (
+    format_shopee_status,
     format_street_address,
     infer_date_from_order_sn,
     merge_products,
@@ -985,4 +986,8 @@ def export_csv(path: str | Path, rows) -> None:
         w = csv.writer(f)
         w.writerow(cols)
         for r in rows:
-            w.writerow([r[c] if c in r.keys() else "" for c in cols])
+            rd = dict(r)
+            w.writerow([
+                format_shopee_status(rd) if c == "order_status" else (rd.get(c, ""))
+                for c in cols
+            ])

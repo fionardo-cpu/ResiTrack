@@ -2835,6 +2835,60 @@ def test_order_date_sorting_and_status_cell_timestamp():
             mw_mod.load_settings, mw_mod.save_settings = old_load, old_save
 
 
+def test_standardized_shopee_status_labels():
+    from PySide6.QtWidgets import QApplication
+    from resitrack.inspector import InspectorPanel
+    from resitrack.models import (
+        ST_CANCELED_BUYER,
+        ST_CANCELED_SYSTEM,
+        ST_COMPLETED,
+        ST_DELIVERED,
+        ST_ERROR,
+        ST_OUT,
+        ST_PENDING,
+        ST_RTS_BALSIS,
+        ST_RTS_REJECTED,
+        ST_RTS_RETURN,
+        ST_TRANSIT,
+        format_shopee_status,
+    )
+
+    assert format_shopee_status({"status": ST_TRANSIT, "order_status": "SHIPPED"}) == "Dalam Perjalanan"
+    assert format_shopee_status({"status": ST_TRANSIT, "order_status": "Sedang Dikirim"}) == "Dalam Perjalanan"
+    assert format_shopee_status({"status": ST_OUT, "order_status": "SHIPPED"}) == "Sedang Diantar"
+    assert format_shopee_status({"status": ST_DELIVERED, "order_status": "TO_CONFIRM_RECEIVE"}) == "Terkirim"
+    assert format_shopee_status({"status": ST_COMPLETED, "order_status": "COMPLETED"}) == "Selesai · Dana Cair"
+    assert format_shopee_status({"status": ST_PENDING, "order_status": "READY_TO_SHIP"}) == "Menunggu Pickup"
+    assert format_shopee_status({"status": ST_RTS_BALSIS, "order_status": "SHIPPED"}) == "Gagal - Balsis"
+    assert format_shopee_status({"status": ST_RTS_REJECTED, "order_status": "SHIPPED"}) == "Gagal - Ditolak"
+    assert format_shopee_status({"status": ST_RTS_RETURN, "order_status": "TO_RETURN"}) == "Pengembalian"
+    assert format_shopee_status({"status": ST_CANCELED_BUYER, "order_status": "CANCELLED"}) == "Canceled - Pembeli"
+    assert format_shopee_status({"status": ST_CANCELED_SYSTEM, "order_status": "CANCELLED"}) == "Canceled - Sistem"
+    assert format_shopee_status({"status": ST_ERROR, "order_status": "SHIPPED", "error": "timeout"}) == "Dalam Perjalanan"
+
+    assert format_shopee_status("TO_CONFIRM_RECEIVE") == "Terkirim"
+    assert format_shopee_status("COMPLETED") == "Selesai · Dana Cair"
+    assert format_shopee_status("READY_TO_SHIP") == "Menunggu Pickup"
+    assert format_shopee_status("Sedang Dikirim") == "Dalam Perjalanan"
+
+    _app = QApplication.instance() or QApplication([])
+    insp = InspectorPanel()
+    try:
+        insp.set_rows([{
+            "resi": "SPX001", "courier": "SPX", "order_sn": "261129TEST01",
+            "buyer_username": "dindadanur", "order_status": "TO_CONFIRM_RECEIVE", "status": ST_DELIVERED,
+        }])
+        assert insp._lbl_shop_status.text() == "Terkirim"
+
+        insp.set_rows([{
+            "resi": "SPX002", "courier": "SPX", "order_sn": "261129TEST02",
+            "buyer_username": "sarifatinaja", "order_status": "COMPLETED", "status": ST_COMPLETED,
+        }])
+        assert insp._lbl_shop_status.text() == "Selesai · Dana Cair"
+    finally:
+        insp.close()
+
+
 if __name__ == "__main__":
     import gc
     from PySide6.QtWidgets import QApplication

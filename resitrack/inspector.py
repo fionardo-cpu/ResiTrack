@@ -39,6 +39,7 @@ from .models import (
     effective_status,
     format_date_short,
     format_idr,
+    format_shopee_status,
     format_street_address,
     is_masked_blank,
     payment_details_dict,
@@ -817,7 +818,7 @@ class InspectorPanel(QWidget):
         else:
             self._k_order_date.hide()
             self._lbl_order_date.hide()
-        self._lbl_shop_status.setText(r.get("order_status") or "-")
+        self._lbl_shop_status.setText(format_shopee_status(r) or "-")
         if rec_display:
             self._lbl_recipient.setText(rec_display)
         elif is_api:

@@ -44,6 +44,21 @@ STATUS_SHORT_LABELS = {
     ST_CANCELED_SYSTEM: "Canceled - Sistem",
 }
 
+STATUS_SIDEBAR_LABELS: dict[str, str] = {
+    ST_PENDING: "Menunggu Pickup",
+    ST_TRANSIT: "Dalam Perjalanan",
+    ST_OUT: "Sedang Diantar",
+    ST_DELIVERED: "Terkirim",
+    ST_COMPLETED: "Selesai · Dana Cair",
+    ST_RTS_BALSIS: "Gagal - Balsis",
+    ST_RTS_REJECTED: "Gagal - Ditolak",
+    ST_RTS_RETURN: "Pengembalian",
+    ST_CANCELED_BUYER: "Canceled - Pembeli",
+    ST_CANCELED_SYSTEM: "Canceled - Sistem",
+    ST_ERROR: "Kendala Lacak",
+    ST_UNKNOWN: "Tidak Diketahui",
+}
+
 ALL_STATUSES = [
     ST_PENDING,
     ST_TRANSIT,
@@ -619,6 +634,46 @@ def effective_status(row: dict) -> str:
     if raw_st not in FINAL_STATUSES and row.get("error") and not row.get("last_event"):
         return ST_ERROR
     return raw_st or ST_UNKNOWN
+
+
+def format_shopee_status(row_or_status: dict | str) -> str:
+    """Normalize raw Shopee order_status / row state to the canonical left-sidebar Indonesian label."""
+    if isinstance(row_or_status, dict):
+        st = effective_status(row_or_status)
+        if st in STATUS_SIDEBAR_LABELS and st not in (ST_ERROR, ST_UNKNOWN):
+            return STATUS_SIDEBAR_LABELS[st]
+        raw = (row_or_status.get("order_status") or "").strip()
+        cancel_by = row_or_status.get("cancel_by") or ""
+        cancel_reason = row_or_status.get("cancel_reason") or ""
+        fallback = STATUS_SIDEBAR_LABELS.get(st, "")
+    else:
+        raw = str(row_or_status or "").strip()
+        cancel_by = ""
+        cancel_reason = ""
+        fallback = ""
+
+    low = raw.lower()
+    if not low:
+        return fallback
+    if any(k in low for k in ("completed", "selesai")):
+        return STATUS_SIDEBAR_LABELS[ST_COMPLETED]
+    if any(k in low for k in ("to_confirm_receive", "terkirim", "delivered", "telah diterima", "diterima")):
+        return STATUS_SIDEBAR_LABELS[ST_DELIVERED]
+    if any(k in low for k in ("to_return", "pengembalian", "retur", "return")):
+        return STATUS_SIDEBAR_LABELS[ST_RTS_RETURN]
+    if any(k in low for k in ("cancel", "batal")):
+        return STATUS_SIDEBAR_LABELS[classify_cancel_actor(cancel_by, cancel_reason, raw)]
+    if any(k in low for k in ("balsis", "balikan sistem")):
+        return STATUS_SIDEBAR_LABELS[ST_RTS_BALSIS]
+    if any(k in low for k in ("ditolak", "reject", "gagal")):
+        return STATUS_SIDEBAR_LABELS[ST_RTS_REJECTED]
+    if any(k in low for k in ("sedang diantar", "out_for_delivery")):
+        return STATUS_SIDEBAR_LABELS[ST_OUT]
+    if any(k in low for k in ("ready_to_ship", "processed", "retry_ship", "unpaid", "perlu dikirim", "sedang dikemas", "belum bayar", "menunggu")):
+        return STATUS_SIDEBAR_LABELS[ST_PENDING]
+    if any(k in low for k in ("shipped", "sedang dikirim", "telah dikirim", "dikirim", "dalam perjalanan")):
+        return STATUS_SIDEBAR_LABELS[ST_TRANSIT]
+    return raw
 
 
 def resolve_lifecycle(

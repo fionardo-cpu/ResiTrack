@@ -95,6 +95,7 @@ from .models import (
     format_date_short,
     format_idr,
     format_order_time,
+    format_shopee_status,
     is_cod_payment,
     is_masked_blank,
     payment_short_label,
@@ -247,7 +248,7 @@ class ResiCellDelegate(_BaseRowDelegate):
         r = option.rect.adjusted(10, 10, -10, -10)
         resi = d.get("resi") or "-"
         courier = (d.get("courier") or "").upper()
-        shop_st = (d.get("order_status") or "").strip() or "Shopee"
+        shop_st = format_shopee_status(d) or "Shopee"
 
         # Top line: monospace resi + subtle inline copy button
         f_resi = QFont("Consolas", 9.5, QFont.DemiBold)
@@ -758,13 +759,15 @@ class FilterProxy(QSortFilterProxyModel):
         if self.text:
             q = self.text.lower()
             hay = " ".join(
-                str(d.get(k) or "")
-                for k in (
-                    "buyer_username", "order_sn", "resi", "courier",
-                    "recipient_name", "recipient_phone", "recipient_address", "city",
-                    "product", "order_status", "status",
-                    "cancel_by", "cancel_reason", "payment_method", "last_event",
-                )
+                [
+                    *(str(d.get(k) or "") for k in (
+                        "buyer_username", "order_sn", "resi", "courier",
+                        "recipient_name", "recipient_phone", "recipient_address", "city",
+                        "product", "order_status", "status",
+                        "cancel_by", "cancel_reason", "payment_method", "last_event",
+                    )),
+                    format_shopee_status(d),
+                ]
             ).lower()
             if resi_val in self.duplicate_resis:
                 hay += " duplikat"
@@ -3235,7 +3238,7 @@ class MainWindow(QMainWindow):
             m.addAction(svg_icon("edit", t["text_secondary"], 14), "Ubah Username Buyer",
                         lambda: self._edit(rows[0], "buyer_username", "Username Buyer"))
             m.addAction("Ubah No. Pesanan", lambda: self._edit(rows[0], "order_sn", "No. Pesanan Shopee"))
-            m.addAction("Ubah Status Shopee", lambda: self._edit(rows[0], "order_status", "Status di Shopee (Selesai/Batal/Dikirim)"))
+            m.addAction("Ubah Status Shopee", lambda: self._edit(rows[0], "order_status", "Status Pesanan (Menunggu Pickup / Dalam Perjalanan / Terkirim / Selesai / Batal)"))
 
         cm = m.addMenu("Ganti Ekspedisi")
         for c in COURIERS:
