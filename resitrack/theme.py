@@ -5,8 +5,27 @@ import ctypes
 import os
 from pathlib import Path
 
+from PySide6.QtCore import QEvent, QObject, QPoint, Qt
 from PySide6.QtGui import QColor, QPalette
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import (
+    QAbstractButton,
+    QAbstractItemView,
+    QAbstractSpinBox,
+    QComboBox,
+    QDateEdit,
+    QLabel,
+    QLineEdit,
+    QMenu,
+    QPlainTextEdit,
+    QSpinBox,
+    QStyle,
+    QStyleOptionComboBox,
+    QStyleOptionSpinBox,
+    QTabBar,
+    QTextEdit,
+    QToolButton,
+    QWidget,
+)
 
 from .config import assets_dir
 from .models import (
@@ -996,3 +1015,116 @@ def apply_windows_titlebar_theme(widget: QWidget, is_dark: bool) -> None:
         ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(val), ctypes.sizeof(val))
     except Exception:
         pass
+
+
+class _SpinBoxCursorFilter(QObject):
+    """Show IBeamCursor over spinbox/dateedit text areas and PointingHandCursor over stepper/dropdown buttons."""
+
+    @staticmethod
+    def is_over_button(widget: QAbstractSpinBox, pos: QPoint) -> bool:
+        if isinstance(widget, QDateEdit) and widget.calendarPopup():
+            opt = QStyleOptionComboBox()
+            opt.initFrom(widget)
+            opt.subControls = QStyle.SC_All
+            r_arrow = widget.style().subControlRect(QStyle.CC_ComboBox, opt, QStyle.SC_ComboBoxArrow, widget)
+            if not r_arrow.isEmpty():
+                return r_arrow.adjusted(-4, -2, 4, 2).contains(pos)
+            return pos.x() >= widget.width() - 24
+        opt = QStyleOptionSpinBox()
+        widget.initStyleOption(opt)
+        r_up = widget.style().subControlRect(QStyle.CC_SpinBox, opt, QStyle.SC_SpinBoxUp, widget)
+        r_dn = widget.style().subControlRect(QStyle.CC_SpinBox, opt, QStyle.SC_SpinBoxDown, widget)
+        if not (r_up.isEmpty() and r_dn.isEmpty()):
+            return r_up.contains(pos) or r_dn.contains(pos)
+        return pos.x() >= widget.width() - 26
+
+    def eventFilter(self, watched, event):
+        if isinstance(watched, QAbstractSpinBox):
+            et = event.type()
+            if et in (QEvent.HoverMove, QEvent.MouseMove):
+                pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+                want = Qt.PointingHandCursor if self.is_over_button(watched, pos) else Qt.IBeamCursor
+                if watched.cursor().shape() != want:
+                    watched.setCursor(want)
+            elif et == QEvent.Leave:
+                if watched.cursor().shape() != Qt.IBeamCursor:
+                    watched.setCursor(Qt.IBeamCursor)
+        return False
+
+
+def apply_spinbox_cursors(widget: QAbstractSpinBox) -> None:
+    """Apply IBeamCursor to text field and PointingHandCursor to stepper/dropdown buttons."""
+    widget.setMouseTracking(True)
+    widget.setAttribute(Qt.WA_Hover, True)
+    widget.setCursor(Qt.IBeamCursor)
+    le = widget.lineEdit()
+    if le is not None:
+        le.setCursor(Qt.IBeamCursor)
+    if not hasattr(widget, "_cursor_filter"):
+        flt = _SpinBoxCursorFilter(widget)
+        widget._cursor_filter = flt  # type: ignore[attr-defined]
+        widget.installEventFilter(flt)
+    if isinstance(widget, QDateEdit) and widget.calendarPopup():
+        cal = widget.calendarWidget()
+        if cal is not None:
+            for tb in cal.findChildren(QToolButton):
+                tb.setCursor(Qt.PointingHandCursor)
+            for view in cal.findChildren(QAbstractItemView):
+                view.setCursor(Qt.PointingHandCursor)
+                if view.viewport() is not None:
+                    view.viewport().setCursor(Qt.PointingHandCursor)
+            for sb in cal.findChildren(QSpinBox):
+                apply_spinbox_cursors(sb)
+
+
+def apply_line_edit_cursors(edit: QLineEdit) -> None:
+    """Apply IBeamCursor to text area and PointingHandCursor to clear button."""
+    edit.setCursor(Qt.IBeamCursor)
+    for tb in edit.findChildren(QToolButton):
+        act = tb.defaultAction()
+        if act is not None and act.objectName() == "_q_qlineeditclearaction":
+            tb.setCursor(Qt.PointingHandCursor)
+        else:
+            tb.setCursor(Qt.IBeamCursor)
+
+
+def apply_combo_cursors(combo: QComboBox) -> None:
+    """Apply PointingHandCursor to combo box and its dropdown popup view."""
+    combo.setCursor(Qt.PointingHandCursor)
+    view = combo.view()
+    if view is not None:
+        view.setCursor(Qt.PointingHandCursor)
+        if view.viewport() is not None:
+            view.viewport().setCursor(Qt.PointingHandCursor)
+
+
+def apply_menu_cursors(menu: QMenu) -> None:
+    """Apply PointingHandCursor to a popup menu."""
+    menu.setCursor(Qt.PointingHandCursor)
+
+
+def apply_ui_cursors(root: QWidget) -> None:
+    """Recursively enforce PointingHandCursor on clickables and IBeamCursor on text inputs."""
+    widgets = [root] + root.findChildren(QWidget)
+    for w in widgets:
+        if isinstance(w, QAbstractSpinBox):
+            apply_spinbox_cursors(w)
+        elif isinstance(w, QLineEdit):
+            if not isinstance(w.parent(), QAbstractSpinBox):
+                apply_line_edit_cursors(w)
+        elif isinstance(w, (QPlainTextEdit, QTextEdit)):
+            w.setCursor(Qt.IBeamCursor)
+            if w.viewport() is not None:
+                w.viewport().setCursor(Qt.IBeamCursor)
+        elif isinstance(w, QComboBox):
+            apply_combo_cursors(w)
+        elif isinstance(w, QAbstractButton):
+            if isinstance(w, QToolButton) and isinstance(w.parent(), QLineEdit):
+                continue
+            w.setCursor(Qt.PointingHandCursor)
+        elif isinstance(w, QTabBar):
+            w.setCursor(Qt.PointingHandCursor)
+        elif isinstance(w, QMenu):
+            apply_menu_cursors(w)
+        elif isinstance(w, QLabel) and bool(w.textInteractionFlags() & Qt.TextSelectableByMouse):
+            w.setCursor(Qt.IBeamCursor)

@@ -3407,6 +3407,177 @@ def test_scalev_api_client_worker_and_unified_realtime_sync():
             mw_mod.load_settings, mw_mod.save_settings = old_load, old_save
 
 
+def test_auto_refresh_default_15_and_ui_cursors():
+    import json
+    import tempfile
+    from pathlib import Path
+    from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+    from PySide6.QtGui import QHoverEvent
+    from PySide6.QtWidgets import (
+        QAbstractItemView,
+        QApplication,
+        QCheckBox,
+        QLineEdit,
+        QPushButton,
+        QTabWidget,
+        QToolButton,
+    )
+    import resitrack.config as cfg
+    import resitrack.main_window as mw_mod
+    from resitrack.dialogs import AddDialog, SettingsDialog, ShopeeSyncDialog
+    from resitrack.theme import _SpinBoxCursorFilter, build_stylesheet
+
+    assert cfg.DEFAULTS["auto_refresh_minutes"] == 15
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        old_cfg_set = cfg.SETTINGS_PATH
+        try:
+            # 1. One-time migration from legacy default 60 -> 15
+            cfg.SETTINGS_PATH = tmp_path / "legacy.json"
+            cfg.SETTINGS_PATH.write_text(json.dumps({"auto_refresh_minutes": 60}), encoding="utf-8")
+            s_legacy = cfg.load_settings()
+            assert s_legacy["auto_refresh_minutes"] == 15
+            assert s_legacy.get("_migrated_auto_refresh_15") is True
+            assert json.loads(cfg.SETTINGS_PATH.read_text(encoding="utf-8"))["auto_refresh_minutes"] == 15
+
+            # 2. Preserve custom value (30) and post-migration explicit 60
+            cfg.SETTINGS_PATH = tmp_path / "custom.json"
+            cfg.SETTINGS_PATH.write_text(json.dumps({"auto_refresh_minutes": 30}), encoding="utf-8")
+            assert cfg.load_settings()["auto_refresh_minutes"] == 30
+
+            cfg.SETTINGS_PATH = tmp_path / "explicit60.json"
+            cfg.SETTINGS_PATH.write_text(
+                json.dumps({"auto_refresh_minutes": 60, "_migrated_auto_refresh_15": True}),
+                encoding="utf-8",
+            )
+            assert cfg.load_settings()["auto_refresh_minutes"] == 60
+        finally:
+            cfg.SETTINGS_PATH = old_cfg_set
+
+        # 3. Cursor audit across dialogs and MainWindow
+        app = QApplication.instance() or QApplication([])
+        app.setStyleSheet(build_stylesheet(False))
+
+        db_path = tmp_path / "cursor_test.db"
+        settings_path = tmp_path / "cursor_settings.json"
+        old_cfg_db = cfg.DB_PATH
+        old_load, old_save = mw_mod.load_settings, mw_mod.save_settings
+        try:
+            cfg.DB_PATH = db_path
+            cfg.SETTINGS_PATH = settings_path
+            mw_mod.load_settings = lambda: dict(cfg.DEFAULTS, auto_refresh_minutes=0)
+            mw_mod.save_settings = lambda s: None
+
+            win = mw_mod.MainWindow(auto_sync=False)
+            try:
+                # MainWindow controls
+                assert win.search.cursor().shape() == Qt.IBeamCursor
+                clear_btns = [
+                    tb for tb in win.search.findChildren(QToolButton)
+                    if tb.defaultAction() and tb.defaultAction().objectName() == "_q_qlineeditclearaction"
+                ]
+                assert clear_btns and clear_btns[0].cursor().shape() == Qt.PointingHandCursor
+                assert win.table.horizontalHeader().cursor().shape() == Qt.PointingHandCursor
+                assert win._import_menu.cursor().shape() == Qt.PointingHandCursor
+                assert win._more_menu.cursor().shape() == Qt.PointingHandCursor
+                row_menu = win._build_row_menu([{"resi": "SPX123", "courier": "SPX"}])
+                assert row_menu.cursor().shape() == Qt.PointingHandCursor
+
+                # InspectorPanel cursors
+                assert win.inspector._lbl_resi.cursor().shape() == Qt.IBeamCursor
+                assert win.inspector._lbl_buyer.cursor().shape() == Qt.IBeamCursor
+                assert win.inspector._lbl_buyer_sub.cursor().shape() == Qt.IBeamCursor
+                assert win.inspector._btn_copy_resi.cursor().shape() == Qt.PointingHandCursor
+                assert win.inspector._btn_refresh.cursor().shape() == Qt.PointingHandCursor
+
+                # FilterPopover QDateEdits & buttons
+                win._filter_popover._set_date_preset("custom")
+                win._filter_popover.show()
+                app.processEvents()
+                for de in (win._filter_popover._dt_from, win._filter_popover._dt_to):
+                    assert de.lineEdit().cursor().shape() == Qt.IBeamCursor
+                    assert not _SpinBoxCursorFilter.is_over_button(de, QPoint(15, de.height() // 2))
+                    assert _SpinBoxCursorFilter.is_over_button(de, QPoint(de.width() - 8, de.height() // 2))
+                win._filter_popover.hide()
+
+                # SettingsDialog: 15m default + Rentang tarik visible + SpinBox/LineEdit/Combo/CheckBox cursors
+                sd = SettingsDialog(dict(cfg.DEFAULTS), lambda s: win._shopee(s), win, scalev_factory=lambda s: win._scalev(s))
+                sd.show()
+                app.processEvents()
+                assert sd.auto.value() == 15
+
+                tw = sd.findChild(QTabWidget)
+                assert tw.tabBar().cursor().shape() == Qt.PointingHandCursor
+
+                # Tab 4: Rentang tarik stays visible
+                tw.setCurrentIndex(3)
+                app.processEvents()
+                assert sd.scalev_sync_days.isVisible()
+
+                for tab_idx, sbs in (
+                    (0, (sd.auto, sd.delay)),
+                    (2, (sd.shopee_sync_interval,)),
+                    (3, (sd.scalev_sync_days,)),
+                ):
+                    tw.setCurrentIndex(tab_idx)
+                    app.processEvents()
+                    for sb in sbs:
+                        assert sb.lineEdit().cursor().shape() == Qt.IBeamCursor
+                        p_text = QPoint(20, sb.height() // 2)
+                        p_up = QPoint(sb.width() - 8, 6)
+                        p_dn = QPoint(sb.width() - 8, sb.height() - 6)
+                        assert not _SpinBoxCursorFilter.is_over_button(sb, p_text)
+                        assert _SpinBoxCursorFilter.is_over_button(sb, p_up)
+                        assert _SpinBoxCursorFilter.is_over_button(sb, p_dn)
+
+                        app.sendEvent(sb, QHoverEvent(QEvent.HoverMove, QPointF(p_up), QPointF(p_text), QPointF(0, 0)))
+                        assert sb.cursor().shape() == Qt.PointingHandCursor
+                        app.sendEvent(sb, QHoverEvent(QEvent.HoverMove, QPointF(p_text), QPointF(p_up), QPointF(0, 0)))
+                        assert sb.cursor().shape() == Qt.IBeamCursor
+
+                assert sd.theme_combo.cursor().shape() == Qt.PointingHandCursor
+                assert sd.theme_combo.view().cursor().shape() == Qt.PointingHandCursor
+                assert sd.theme_combo.view().viewport().cursor().shape() == Qt.PointingHandCursor
+                for le in sd.findChildren(QLineEdit):
+                    assert le.cursor().shape() == Qt.IBeamCursor
+                for cb in sd.findChildren(QCheckBox):
+                    assert cb.cursor().shape() == Qt.PointingHandCursor
+                for btn in sd.findChildren(QPushButton):
+                    assert btn.cursor().shape() == Qt.PointingHandCursor
+                sd.close()
+
+                # ShopeeSyncDialog DateEdits + calendar popup
+                ssd = ShopeeSyncDialog(win)
+                ssd.show()
+                app.processEvents()
+                for de in (ssd.dt_from, ssd.dt_to):
+                    assert de.lineEdit().cursor().shape() == Qt.IBeamCursor
+                    assert not _SpinBoxCursorFilter.is_over_button(de, QPoint(20, de.height() // 2))
+                    assert _SpinBoxCursorFilter.is_over_button(de, QPoint(de.width() - 8, de.height() // 2))
+                    cal = de.calendarWidget()
+                    assert all(tb.cursor().shape() == Qt.PointingHandCursor for tb in cal.findChildren(QToolButton))
+                    assert all(v.cursor().shape() == Qt.PointingHandCursor for v in cal.findChildren(QAbstractItemView))
+                ssd.close()
+
+                # AddDialog
+                ad = AddDialog(win)
+                ad.show()
+                app.processEvents()
+                assert ad.text.cursor().shape() == Qt.IBeamCursor
+                assert ad.text.viewport().cursor().shape() == Qt.IBeamCursor
+                assert ad.username.cursor().shape() == Qt.IBeamCursor
+                assert ad.courier.cursor().shape() == Qt.PointingHandCursor
+                assert ad.courier.view().cursor().shape() == Qt.PointingHandCursor
+                ad.close()
+            finally:
+                win.close()
+                win.db.close()
+        finally:
+            cfg.DB_PATH, cfg.SETTINGS_PATH = old_cfg_db, old_cfg_set
+            mw_mod.load_settings, mw_mod.save_settings = old_load, old_save
+
+
 if __name__ == "__main__":
     import gc
     from PySide6.QtWidgets import QApplication

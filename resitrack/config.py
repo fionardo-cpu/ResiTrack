@@ -70,7 +70,7 @@ DEFAULTS: dict = {
     # Behaviour
     "theme": "light",                     # "light" | "dark"
     "inspector_open": True,
-    "auto_refresh_minutes": 60,
+    "auto_refresh_minutes": 15,
     "request_delay_seconds": 1.0,
 }
 
@@ -79,7 +79,17 @@ def load_settings() -> dict:
     s = dict(DEFAULTS)
     if SETTINGS_PATH.exists():
         try:
-            s.update(json.loads(SETTINGS_PATH.read_text(encoding="utf-8")))
+            loaded = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                s.update(loaded)
+                if not loaded.get("_migrated_auto_refresh_15"):
+                    if int(loaded.get("auto_refresh_minutes", 15) or 0) == 60:
+                        s["auto_refresh_minutes"] = 15
+                    s["_migrated_auto_refresh_15"] = True
+                    try:
+                        save_settings(s)
+                    except Exception:
+                        pass
         except Exception:
             pass
     return s

@@ -109,6 +109,8 @@ from .scalev_api import ScalevClient
 from .shopee_api import ShopeeClient
 from .theme import (
     STATUS_META,
+    apply_menu_cursors,
+    apply_ui_cursors,
     apply_windows_titlebar_theme,
     build_palette,
     build_stylesheet,
@@ -582,7 +584,7 @@ class HoverTableView(QTableView):
         self.hovered_copy_row = copy_row
         self.hovered_dup_row = dup_row
         self.viewport().setCursor(
-            Qt.PointingHandCursor if (copy_row != -1 or dup_row != -1) else Qt.ArrowCursor
+            Qt.PointingHandCursor if new_row != -1 else Qt.ArrowCursor
         )
         if changed:
             self.viewport().update()
@@ -1027,6 +1029,7 @@ class FilterPopover(QFrame):
         self._tabs_stack.addWidget(pg_other)
 
         self._sync_tab_badges()
+        apply_ui_cursors(self)
 
     def _set_tab(self, idx: int) -> None:
         self._tabs_stack.setCurrentIndex(idx)
@@ -1280,6 +1283,7 @@ class DuplicateGroupPopover(QFrame):
         self._list_lay.setSpacing(6)
         self._scroll.setWidget(self._list_host)
         root.addWidget(self._scroll)
+        apply_ui_cursors(self)
 
     def _clear_items(self) -> None:
         while self._list_lay.count():
@@ -2002,6 +2006,7 @@ class MainWindow(QMainWindow):
         self.table.setItemDelegateForColumn(COL["event"], d_event)
 
         hh = self.table.horizontalHeader()
+        hh.setCursor(Qt.PointingHandCursor)
         hh.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         hh.setMinimumSectionSize(110)
         hh.setSortIndicatorShown(True)
@@ -2108,6 +2113,7 @@ class MainWindow(QMainWindow):
 
         root.addWidget(self._split, 1)
         self.setCentralWidget(central)
+        apply_ui_cursors(self)
 
     # ------------------------------------------------------------------ Navigation & Filters
     def _refresh_more_menu_icons(self):
@@ -2671,7 +2677,7 @@ class MainWindow(QMainWindow):
     def _auto_sync_stale_on_startup(self):
         if self._batch_worker is not None:
             return
-        max_age = int(self.settings.get("auto_refresh_minutes", 60) or 60)
+        max_age = int(self.settings.get("auto_refresh_minutes", 15) or 15)
         stale = self.db.sync_queue_resis(max_age_minutes=max_age, include_all_active=False)
         if stale:
             self.track_rows(stale, auto=True)
@@ -3453,6 +3459,7 @@ class MainWindow(QMainWindow):
     def _build_row_menu(self, rows: list[dict], from_inspector: bool = False) -> QMenu:
         t = get_tokens(self.current_theme == "dark")
         m = QMenu(self)
+        apply_menu_cursors(m)
         if not from_inspector:
             m.addAction(svg_icon("panel-right", t["text_secondary"], 14), "Lihat Detail & Lacak", lambda: self._on_table_clicked())
         m.addAction(svg_icon("refresh", t["text_secondary"], 14), "Lacak Sekarang", lambda: self.track_rows(rows))
@@ -3474,10 +3481,12 @@ class MainWindow(QMainWindow):
             m.addAction("Ubah Status Shopee", lambda: self._edit(rows[0], "order_status", "Status Pesanan (Menunggu Pickup / Dalam Perjalanan / Terkirim / Selesai / Batal)"))
 
         cm = m.addMenu("Ganti Ekspedisi")
+        apply_menu_cursors(cm)
         for c in COURIERS:
             cm.addAction(c, lambda c=c: self._set_field(rows, "courier", c))
 
         sm = m.addMenu("Atur Status Manual")
+        apply_menu_cursors(sm)
         for s in ALL_STATUSES:
             if s == ST_ERROR:
                 continue

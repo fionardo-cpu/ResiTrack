@@ -47,7 +47,7 @@ from .models import (
     row_lifecycle,
     row_order_date,
 )
-from .theme import courier_style, duplicate_style, get_tokens, payment_style, status_style
+from .theme import apply_ui_cursors, courier_style, duplicate_style, get_tokens, payment_style, status_style
 
 
 class _StatusPill(QFrame):
@@ -245,6 +245,7 @@ class InspectorPanel(QWidget):
         self._build_single_page()
         self._build_multi_page()
         self._stack.setCurrentIndex(0)
+        apply_ui_cursors(self)
 
     # ------------------------------------------------------------------ Page Builders
     def _make_close_btn(self) -> QPushButton:
@@ -455,6 +456,8 @@ class InspectorPanel(QWidget):
         self._lbl_buyer.setStyleSheet("font-size: 13.5px; font-weight: 600;")
         self._lbl_buyer_sub = QLabel("Pembeli Shopee")
         self._lbl_buyer_sub.setObjectName("MutedText")
+        self._lbl_buyer_sub.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self._lbl_buyer_sub.setCursor(Qt.IBeamCursor)
         b_info.addWidget(self._lbl_buyer)
         b_info.addWidget(self._lbl_buyer_sub)
 

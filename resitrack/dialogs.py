@@ -35,7 +35,7 @@ from .couriers import detect_courier, normalize_resi
 from .icons import svg_icon
 from .models import COURIERS, format_date_short, resolve_date_range
 from .scalev_api import ScalevClient
-from .theme import apply_windows_titlebar_theme, get_tokens
+from .theme import apply_spinbox_cursors, apply_ui_cursors, apply_windows_titlebar_theme, get_tokens
 
 ICON_PATH = assets_dir() / "icon.png"
 
@@ -116,6 +116,7 @@ class AddDialog(QDialog):
         bb.accepted.connect(self._on_accept)
         bb.rejected.connect(self.reject)
         lay.addWidget(bb)
+        apply_ui_cursors(self)
 
     def _on_accept(self):
         if not self.records():
@@ -178,11 +179,11 @@ class SettingsDialog(QDialog):
         f_gen.addRow("Pilihan Tema:", self.theme_combo)
 
         self.auto = QSpinBox()
-        self.auto.setCursor(Qt.IBeamCursor)
         self.auto.setMinimumHeight(36)
         self.auto.setRange(0, 1440)
         self.auto.setSuffix(" menit (0 = mati)")
-        self.auto.setValue(int(self.s.get("auto_refresh_minutes", 60)))
+        self.auto.setValue(int(self.s.get("auto_refresh_minutes", 15)))
+        apply_spinbox_cursors(self.auto)
         auto_wrap = QVBoxLayout()
         auto_wrap.setSpacing(4)
         auto_wrap.addWidget(self.auto)
@@ -192,12 +193,12 @@ class SettingsDialog(QDialog):
         f_gen.addRow("Auto lacak ulang:", auto_wrap)
 
         self.delay = QDoubleSpinBox()
-        self.delay.setCursor(Qt.IBeamCursor)
         self.delay.setMinimumHeight(36)
         self.delay.setRange(0, 10)
         self.delay.setSingleStep(0.5)
         self.delay.setSuffix(" detik")
         self.delay.setValue(float(self.s.get("request_delay_seconds", 1.0)))
+        apply_spinbox_cursors(self.delay)
         delay_wrap = QVBoxLayout()
         delay_wrap.setSpacing(4)
         delay_wrap.addWidget(self.delay)
@@ -305,11 +306,11 @@ class SettingsDialog(QDialog):
         self.shopee_auto_sync.setChecked(bool(self.s.get("shopee_auto_sync_enabled", True)))
 
         self.shopee_sync_interval = QSpinBox()
-        self.shopee_sync_interval.setCursor(Qt.IBeamCursor)
         self.shopee_sync_interval.setMinimumHeight(36)
         self.shopee_sync_interval.setRange(1, 60)
         self.shopee_sync_interval.setSuffix(" menit")
         self.shopee_sync_interval.setValue(max(1, int(self.s.get("shopee_auto_sync_minutes", 2) or 2)))
+        apply_spinbox_cursors(self.shopee_sync_interval)
 
         f_shp.addRow("Partner ID:", self.pid)
         f_shp.addRow("Partner Key:", self.pkey)
@@ -417,11 +418,11 @@ class SettingsDialog(QDialog):
         self.scalev_auto_sync.setChecked(bool(self.s.get("scalev_auto_sync_enabled", True)))
 
         self.scalev_sync_days = QSpinBox()
-        self.scalev_sync_days.setCursor(Qt.IBeamCursor)
         self.scalev_sync_days.setMinimumHeight(36)
         self.scalev_sync_days.setRange(1, 365)
         self.scalev_sync_days.setSuffix(" hari")
         self.scalev_sync_days.setValue(max(1, int(self.s.get("scalev_sync_days", 30) or 30)))
+        apply_spinbox_cursors(self.scalev_sync_days)
 
         f_scl.addRow("API Key Scalev:", self.scalev_key)
         f_scl.addRow("Host Scalev API:", self.scalev_host)
@@ -468,6 +469,7 @@ class SettingsDialog(QDialog):
         bb.accepted.connect(self._save)
         bb.rejected.connect(self.reject)
         lay.addWidget(bb)
+        apply_ui_cursors(self)
 
     def _collect(self):
         self.s["theme"] = self.theme_combo.currentData()
@@ -673,7 +675,7 @@ class ShopeeSyncDialog(QDialog):
             de.setDisplayFormat("dd MMM yyyy")
             de.setMaximumDate(max_qd)
             de.setMinimumHeight(36)
-            de.setCursor(Qt.PointingHandCursor)
+            apply_spinbox_cursors(de)
             de.dateChanged.connect(self._on_date_edited)
             col.addWidget(lbl)
             col.addWidget(de)
@@ -703,6 +705,7 @@ class ShopeeSyncDialog(QDialog):
         lay.addWidget(bb)
 
         self.apply_preset("last_15d")
+        apply_ui_cursors(self)
 
     def _style_presets(self) -> None:
         t = get_tokens(self._is_dark)
