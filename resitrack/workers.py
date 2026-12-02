@@ -174,3 +174,49 @@ class ShopeeSyncWorker(QRunnable):
         except Exception as e:  # noqa: BLE001
             traceback.print_exc()
             self._safe_emit(self.signals.error, f"Sync Shopee gagal: {e}")
+
+
+class ScalevSyncWorker(QRunnable):
+    """Background worker that pulls recent Scalev orders via Open API and enriches Shopee shipments."""
+
+    def __init__(self, db, client, days: int = 30, max_pages: int = 40):
+        super().__init__()
+        self.setAutoDelete(False)
+        self.db, self.client = db, client
+        self.days = days
+        self.max_pages = max_pages
+        self.signals = WorkerSignals()
+        self.cancelled = False
+
+    def _safe_emit(self, sig, *args):
+        try:
+            sig.emit(*args)
+        except RuntimeError:
+            pass
+
+    def run(self):
+        try:
+            self._safe_emit(self.signals.progress, "Menarik data customer dari Scalev API...")
+            recs, fb_pool = self.client.sync(
+                days=self.days,
+                max_pages=self.max_pages,
+                progress=lambda m: self._safe_emit(self.signals.progress, m),
+            )
+            if self.cancelled:
+                self._safe_emit(self.signals.finished, "Sinkronisasi Scalev dibatalkan.")
+                return
+            res = self.db.enrich_from_scalev(recs, fallback_candidates=fb_pool)
+            upd = int(res.get("updated") or 0)
+            fb_upd = int(res.get("fallback_updated") or 0)
+            upd_resis = list(res.get("updated_resis") or [])
+            self._safe_emit(self.signals.sync_completed, 0, upd, upd_resis)
+            if upd > 0 and fb_upd > 0:
+                msg = f"Scalev API: {upd} data customer dilengkapi ({fb_upd} via inisial+HP)."
+            elif upd > 0:
+                msg = f"Scalev API: {upd} data customer dilengkapi."
+            else:
+                msg = f"Scalev API: {len(recs)} order dicek, semua data customer sudah lengkap."
+            self._safe_emit(self.signals.finished, msg)
+        except Exception as e:  # noqa: BLE001
+            traceback.print_exc()
+            self._safe_emit(self.signals.error, str(e))

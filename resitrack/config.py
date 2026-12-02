@@ -60,6 +60,13 @@ DEFAULTS: dict = {
     "shopee_auto_sync_minutes": 2,
     "shopee_last_sync_at": "",
     "shopee_last_sync_ts": 0,
+    # Scalev Open API v3
+    "scalev_api_key": "",
+    "scalev_api_host": "https://api.scalev.com",
+    "scalev_auto_sync_enabled": True,
+    "scalev_sync_days": 30,
+    "scalev_last_sync_at": "",
+    "scalev_last_sync_ts": 0,
     # Behaviour
     "theme": "light",                     # "light" | "dark"
     "inspector_open": True,

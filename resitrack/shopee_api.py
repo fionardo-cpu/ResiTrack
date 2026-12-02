@@ -218,25 +218,27 @@ class ShopeeClient:
             start = max(0, end - 60)
         sns: list[str] = []
         seen: set[str] = set()
-        win_from = start
-        while win_from < end:                       # API allows max 15-day windows
-            win_to = min(win_from + 15 * 86400 - 1, end)
-            cursor = ""
-            while True:
-                resp = self.get("/api/v2/order/get_order_list", {
-                    "time_range_field": time_range_field, "time_from": win_from, "time_to": win_to,
-                    "page_size": 100, "cursor": cursor,
-                    "response_optional_fields": "order_status"})
-                for o in resp.get("order_list", []):
-                    if o.get("order_status", "SHIPPED") in TRACKABLE_ORDER_STATUS:
-                        sn = o.get("order_sn") or ""
-                        if sn and sn not in seen:
-                            seen.add(sn)
-                            sns.append(sn)
-                if not resp.get("more"):
-                    break
-                cursor = resp.get("next_cursor", "")
-            win_from = win_to + 1
+        fields = ("create_time", "update_time") if time_range_field == "both" else (time_range_field,)
+        for fld in fields:
+            win_from = start
+            while win_from < end:                       # API allows max 15-day windows
+                win_to = min(win_from + 15 * 86400 - 1, end)
+                cursor = ""
+                while True:
+                    resp = self.get("/api/v2/order/get_order_list", {
+                        "time_range_field": fld, "time_from": win_from, "time_to": win_to,
+                        "page_size": 100, "cursor": cursor,
+                        "response_optional_fields": "order_status"})
+                    for o in resp.get("order_list", []):
+                        if o.get("order_status", "SHIPPED") in TRACKABLE_ORDER_STATUS:
+                            sn = o.get("order_sn") or ""
+                            if sn and sn not in seen:
+                                seen.add(sn)
+                                sns.append(sn)
+                    if not resp.get("more"):
+                        break
+                    cursor = resp.get("next_cursor", "")
+                win_from = win_to + 1
         return sns
 
     def order_details(self, order_sns: list[str]) -> list[dict]:

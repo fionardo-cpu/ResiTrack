@@ -3192,6 +3192,221 @@ def test_realtime_untracked_finished_sync_queue_and_no_click_needed():
             mw_mod.load_settings, mw_mod.save_settings = old_load, old_save
 
 
+def test_scalev_api_client_worker_and_unified_realtime_sync():
+    import time
+    from PySide6.QtWidgets import QApplication, QTabWidget
+    import resitrack.config as cfg
+    import resitrack.db as db_mod
+    import resitrack.main_window as mw_mod
+    from resitrack.dialogs import SettingsDialog
+    from resitrack.models import ST_CANCELED_SYSTEM
+    from resitrack.scalev_api import ScalevClient, ScalevError
+    from resitrack.shopee_api import ShopeeClient
+    from resitrack.workers import ScalevSyncWorker
+
+    # 1. ScalevClient cursor pagination + nested/flat extraction + /v3/businesses/{b_uid}/orders fallback + 403 error
+    sc = ScalevClient({"scalev_api_key": "sk_test_123", "scalev_api_host": "https://api.scalev.com/"})
+    assert sc.configured() is True
+    assert sc.host == "https://api.scalev.com"
+
+    def _resp(code: int, body: dict):
+        return mock.Mock(status_code=code, text=str(body), json=lambda b=body: b)
+
+    calls = []
+
+    def fake_get(url, params=None, headers=None, timeout=25):
+        calls.append((url, dict(params or {}), dict(headers or {})))
+        if url.endswith("/v3/orders") and not params.get("next_cursor"):
+            return _resp(200, {
+                "data": [
+                    {
+                        "order_id": "261201HTDRTDF",
+                        "order_status": "ready",
+                        "destination_address": {
+                            "name": "Eko Pranata",
+                            "phone": "6285381846060",
+                            "address": "Kantor notaris Eko Pranata",
+                            "subdistrict": "Bilah Hulu",
+                            "city": "Kabupaten Labuhan Batu",
+                            "province": "Sumatera Utara",
+                            "postal_code": "21462",
+                        },
+                        "shipping_details": {
+                            "shipment_receipt": "#SPXID06609397256C",
+                            "shipment_status": "ready",
+                        },
+                    }
+                ],
+                "has_next": True,
+                "next_cursor": "CUR_PAGE_2",
+            })
+        if url.endswith("/v3/orders") and params.get("next_cursor") == "CUR_PAGE_2":
+            return _resp(200, {
+                "data": [
+                    {
+                        "order_id": "261128NURNEW",
+                        "customer_name": "Nur Hidayat",
+                        "customer_phone": "6285263757855",
+                        "address": "Jl. Riau No. 9",
+                        "subdistrict": "Tampan",
+                        "city": "KOTA PEKANBARU",
+                        "province": "RIAU",
+                        "shipment_receipt": "SPX_NUR_REPLACE",
+                        "order_status": "shipped",
+                    }
+                ],
+                "has_next": False,
+                "next_cursor": None,
+            })
+        if url.endswith("/v3/me"):
+            return _resp(200, {"data": {"current_business": {"unique_id": "biz_01", "name": "MasKo"}}})
+        return _resp(404, {"error": "not found"})
+
+    with mock.patch.object(sc.http, "get", side_effect=fake_get):
+        assert "MasKo" in sc.test_connection()
+        recs, fb = sc.sync(days=30, max_pages=10)
+        assert len(recs) == 2
+        assert recs[0]["resi"] == "SPXID06609397256C"
+        assert recs[0]["recipient_name"] == "Eko Pranata"
+        assert recs[0]["recipient_phone"] == "085381846060"
+        assert recs[0]["recipient_address"] == "Kantor notaris Eko Pranata, Bilah Hulu"
+        assert recs[0]["city"] == "Kabupaten Labuhan Batu, Sumatera Utara"
+        assert recs[1]["resi"] == "SPX_NUR_REPLACE"
+        assert len(fb) == 2
+
+    # 404 on /v3/orders triggers /v3/me -> /v3/businesses/{b_uid}/orders fallback automatically
+    sc_fb = ScalevClient({"scalev_api_key": "sk_biz_fallback"})
+
+    def fake_biz_get(url, params=None, headers=None, timeout=25):
+        if url.endswith("/v3/orders"):
+            return _resp(404, {"message": "not found"})
+        if url.endswith("/v3/me"):
+            return _resp(200, {"data": {"current_business": {"unique_id": "biz_99", "name": "TokoMasKo"}}})
+        if url.endswith("/v3/businesses/biz_99/orders"):
+            return _resp(200, {"data": {"results": [{"name": "Test Buyer", "phone": "08123", "shipment_receipt": "SPX_BIZ_1"}], "has_next": False}})
+        return _resp(404, {})
+
+    with mock.patch.object(sc_fb.http, "get", side_effect=fake_biz_get):
+        assert "TokoMasKo" in sc_fb.test_connection()
+        recs_biz, _fb2 = sc_fb.sync(days=30, max_pages=5)
+        assert [r["resi"] for r in recs_biz] == ["SPX_BIZ_1"]
+
+    # 403 error reports required read-only scopes clearly
+    with mock.patch.object(sc.http, "get", return_value=_resp(403, {"error": "forbidden"})):
+        try:
+            sc.test_connection()
+            raise AssertionError("Expected ScalevError on HTTP 403")
+        except ScalevError as exc:
+            assert "order:list" in str(exc) and "order:read" in str(exc)
+
+    # 2. ShopeeClient.order_list(time_range_field="both") queries both create_time and update_time & deduplicates
+    sh = ShopeeClient({"shopee_partner_id": "123", "shopee_partner_key": "k", "shopee_shop_id": "456", "shopee_refresh_token": "r", "shopee_access_token": "a", "shopee_token_expire_at": int(time.time()) + 3600})
+    sh_calls = []
+
+    def fake_sh_get(path, params, _retry=True):
+        sh_calls.append(params.get("time_range_field"))
+        fld = params.get("time_range_field")
+        if fld == "create_time":
+            return {"order_list": [{"order_sn": "SN_SHARED", "order_status": "SHIPPED"}, {"order_sn": "SN_NEW", "order_status": "READY_TO_SHIP"}], "more": False}
+        return {"order_list": [{"order_sn": "SN_SHARED", "order_status": "SHIPPED"}, {"order_sn": "SN_UPD", "order_status": "COMPLETED"}], "more": False}
+
+    with mock.patch.object(sh, "get", side_effect=fake_sh_get):
+        sns = sh.order_list(days=1, time_range_field="both")
+        assert sh_calls == ["create_time", "update_time"]
+        assert sns == ["SN_SHARED", "SN_NEW", "SN_UPD"]
+
+    # 3. ScalevSyncWorker enriches both Layer-1 resi match (even 'ready') and Layer-2 guarded fallback
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        db_path = tmp / "scalev_api_worker.db"
+        settings_path = tmp / "settings.json"
+        settings_path.write_text('{"theme": "light", "inspector_open": false}', encoding="utf-8")
+
+        db = db_mod.DB(db_path)
+        try:
+            db.upsert({
+                "resi": "SPXID06609397256C", "courier": "SPX", "order_sn": "261201RB035HVB",
+                "buyer_username": "andreya.4", "order_source": "shopee_api", "order_status": "SHIPPED",
+            })
+            db.upsert({
+                "resi": "SHPE_NUR_CANC", "courier": "POS", "order_sn": "261128NURCANC",
+                "buyer_username": "resticobi", "recipient_name": "N******t", "recipient_phone": "******55",
+                "city": "KOTA PEKANBARU, RIAU", "order_source": "shopee_api",
+                "order_status": "CANCELLED", "cancel_by": "system", "status": ST_CANCELED_SYSTEM,
+            })
+
+            with mock.patch.object(sc.http, "get", side_effect=fake_get):
+                w = ScalevSyncWorker(db, sc, days=30, max_pages=10)
+                done_msgs = []
+                w.signals.finished.connect(done_msgs.append)
+                w.run()
+                assert len(done_msgs) == 1
+                assert len(db.all(True)) == 2  # non-Shopee Scalev order never inserted
+
+                r_eko = db.get("SPXID06609397256C")
+                assert r_eko["recipient_name"] == "Eko Pranata"
+                assert r_eko["recipient_phone"] == "085381846060"
+                assert r_eko["recipient_address"] == "Kantor notaris Eko Pranata, Bilah Hulu"
+                assert r_eko["city"] == "Kabupaten Labuhan Batu, Sumatera Utara"
+
+                r_nur = db.get("SHPE_NUR_CANC")
+                assert r_nur["recipient_name"] == "Nur Hidayat"
+                assert r_nur["recipient_phone"] == "085263757855"
+                assert r_nur["recipient_address"] == "Jl. Riau No. 9, Tampan"
+        finally:
+            db.close()
+
+        # 4. SettingsDialog Scalev API tab & MainWindow._on_batch_btn_clicked unified pipeline
+        old_cfg_db, old_cfg_set = cfg.DB_PATH, cfg.SETTINGS_PATH
+        old_load, old_save = mw_mod.load_settings, mw_mod.save_settings
+        try:
+            cfg.DB_PATH = db_path
+            cfg.SETTINGS_PATH = settings_path
+            mw_mod.load_settings = lambda: dict(
+                cfg.DEFAULTS,
+                auto_refresh_minutes=0,
+                shopee_partner_id="123",
+                shopee_partner_key="k",
+                shopee_shop_id="456",
+                shopee_refresh_token="rt",
+                shopee_access_token="at",
+                shopee_token_expire_at=int(time.time()) + 3600,
+                scalev_api_key="sk_test_123",
+            )
+            mw_mod.save_settings = lambda s: None
+
+            app = QApplication.instance() or QApplication([])
+            win = mw_mod.MainWindow(auto_sync=False)
+            try:
+                assert hasattr(win, "_act_import_scalev_api")
+                assert hasattr(win, "_act_scalev_api")
+                assert win._shopee_sync_timer.isActive() or not win._auto_sync_enabled
+
+                sd = SettingsDialog(win.settings, lambda s: win._shopee(s), win, scalev_factory=lambda s: win._scalev(s))
+                sd.show()
+                tw = sd.findChild(QTabWidget)
+                assert tw.count() == 4
+                tw.setCurrentIndex(3)
+                app.processEvents()
+                for w_chk in (sd.scalev_key, sd.scalev_host, sd.scalev_sync_days):
+                    assert w_chk.height() >= 34
+                sd.scalev_key.setText("  sk_new_key  ")
+                sd._collect()
+                assert sd.result_settings()["scalev_api_key"] == "sk_new_key"
+                sd.close()
+
+                called = []
+                win._auto_sync_shopee_realtime = lambda **kw: called.append(kw)
+                win._on_batch_btn_clicked()
+                assert called == [{"force_lookback_hours": 48, "chain_scalev": True, "chain_track": True, "manual": True}]
+            finally:
+                win.close()
+                win.db.close()
+        finally:
+            cfg.DB_PATH, cfg.SETTINGS_PATH = old_cfg_db, old_cfg_set
+            mw_mod.load_settings, mw_mod.save_settings = old_load, old_save
+
+
 if __name__ == "__main__":
     import gc
     from PySide6.QtWidgets import QApplication

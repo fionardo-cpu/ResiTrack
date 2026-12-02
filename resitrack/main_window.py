@@ -105,6 +105,7 @@ from .models import (
     row_order_date,
     row_order_timestamp,
 )
+from .scalev_api import ScalevClient
 from .shopee_api import ShopeeClient
 from .theme import (
     STATUS_META,
@@ -117,7 +118,7 @@ from .theme import (
     payment_style,
     status_style,
 )
-from .workers import ShopeeSyncWorker, TrackWorker
+from .workers import ScalevSyncWorker, ShopeeSyncWorker, TrackWorker
 
 ASSETS_DIR = assets_dir()
 ICON_PATH = ASSETS_DIR / "icon.png"
@@ -1566,6 +1567,7 @@ class MainWindow(QMainWindow):
         self._batch_worker: TrackWorker | None = None
         self._single_worker: TrackWorker | None = None
         self._sync_worker: ShopeeSyncWorker | None = None
+        self._scalev_worker: ScalevSyncWorker | None = None
         self._active_workers: set = set()
         self._pending_track_resis: set[str] = set()
         self._auto_sync_enabled = auto_sync
@@ -1592,11 +1594,22 @@ class MainWindow(QMainWindow):
         self._shopee_sync_timer.timeout.connect(self._auto_sync_shopee_realtime)
         self._apply_timer()
 
-        # Silent startup auto-sync so new Shopee orders & tracking statuses update automatically
+        # Silent startup auto-sync so Shopee orders, Scalev customer PII & tracking update automatically
         if self._auto_sync_enabled:
-            QTimer.singleShot(450, self._auto_sync_stale_on_startup)
-            if self.settings.get("shopee_auto_sync_enabled", True) and self._shopee().authorised():
-                QTimer.singleShot(1400, self._auto_sync_shopee_realtime)
+            has_shp = bool(self.settings.get("shopee_auto_sync_enabled", True) and self._shopee().authorised())
+            has_scl = bool(self.settings.get("scalev_auto_sync_enabled", True) and self._scalev().configured())
+            if has_shp or has_scl:
+                QTimer.singleShot(
+                    450,
+                    lambda: self._auto_sync_shopee_realtime(
+                        force_lookback_hours=24,
+                        chain_scalev=True,
+                        chain_track=True,
+                        manual=False,
+                    ),
+                )
+            else:
+                QTimer.singleShot(450, self._auto_sync_stale_on_startup)
 
     # ------------------------------------------------------------------ Theme Application
     def apply_theme(self, theme_name: str):
@@ -1817,12 +1830,15 @@ class MainWindow(QMainWindow):
         self._act_import_shopee_api = self._import_menu.addAction(
             "Tarik dari Shopee API...", self.sync_shopee
         )
+        self._act_import_scalev_api = self._import_menu.addAction(
+            "Tarik dari Scalev API...", self.sync_scalev
+        )
         self.btn_import.setMenu(self._import_menu)
 
         self.btn_batch_track = QPushButton("Lacak")
         self.btn_batch_track.setObjectName("SecondaryBtn")
         self.btn_batch_track.setCursor(Qt.PointingHandCursor)
-        self.btn_batch_track.setToolTip("Lacak semua paket aktif di kurir")
+        self.btn_batch_track.setToolTip("Sinkron Shopee API, Scalev API, dan lacak semua resi aktif")
         self.btn_batch_track.clicked.connect(self._on_batch_btn_clicked)
 
         self.btn_add = QPushButton("Tambah")
@@ -1843,6 +1859,7 @@ class MainWindow(QMainWindow):
         self.btn_more.setToolTip("Opsi lainnya (Shopee API, Scalev, Ekspor CSV, Hapus Semua)")
         self._more_menu = QMenu(self)
         self._act_shopee = self._more_menu.addAction("Tarik dari Shopee API", self.sync_shopee)
+        self._act_scalev_api = self._more_menu.addAction("Tarik dari Scalev API", self.sync_scalev)
         self._act_scalev = self._more_menu.addAction("Impor Customer Scalev (Nama, HP && Alamat)", self.import_scalev)
         self._act_export = self._more_menu.addAction("Ekspor ke CSV", self.export)
         self._act_template = self._more_menu.addAction("Unduh Template CSV", self.save_template)
@@ -2698,16 +2715,42 @@ class MainWindow(QMainWindow):
         w.signals.error.connect(err_single)
         self.pool.start(w)
 
+    def _is_pipeline_running(self) -> bool:
+        return (
+            self._batch_worker is not None
+            or self._sync_worker is not None
+            or self._scalev_worker is not None
+        )
+
     def _on_batch_btn_clicked(self):
-        if self._batch_worker is not None:
+        if self._is_pipeline_running():
             self.stop_batch()
-        else:
-            self.track_rows(self.db.sync_queue_resis(include_all_active=True), auto=False)
+            return
+        if self._shopee().authorised():
+            self._auto_sync_shopee_realtime(
+                force_lookback_hours=48,
+                chain_scalev=True,
+                chain_track=True,
+                manual=True,
+            )
+            return
+        if self._scalev().configured():
+            days = max(1, int(self.settings.get("scalev_sync_days", 30) or 30))
+            self._run_scalev_sync(
+                days=days,
+                max_pages=40,
+                auto=False,
+                on_complete=lambda: self.track_rows(
+                    self.db.sync_queue_resis(include_all_active=True), auto=False
+                ),
+            )
+            return
+        self.track_rows(self.db.sync_queue_resis(include_all_active=True), auto=False)
 
     def _refresh_batch_button_state(self):
         is_dark = self.current_theme == "dark"
         t = get_tokens(is_dark)
-        if self._batch_worker is not None:
+        if self._is_pipeline_running():
             self.btn_batch_track.setText("Hentikan")
             self.btn_batch_track.setIcon(svg_icon("stop", t["danger_fg"], 14))
             self.btn_batch_track.setObjectName("DangerBtn")
@@ -2787,7 +2830,12 @@ class MainWindow(QMainWindow):
             self._sync_lbl.setText("Menghentikan pelacakan...")
         if self._sync_worker is not None:
             self._sync_worker.cancelled = True
+        if self._scalev_worker is not None:
+            self._scalev_worker.cancelled = True
             self._sync_lbl.setText("Membatalkan sinkronisasi Shopee...")
+        if self._scalev_worker is not None:
+            self._scalev_worker.cancelled = True
+            self._sync_lbl.setText("Membatalkan sinkronisasi Scalev...")
 
     # ------------------------------------------------------------------ Drag & Drop
     def dragEnterEvent(self, event: QDragEnterEvent):
@@ -3019,11 +3067,17 @@ class MainWindow(QMainWindow):
 
         return ShopeeClient(settings if settings is not None else self.settings, on_tokens_changed=persist)
 
-    def _record_last_sync(self, shopee_synced: bool = False) -> None:
+    def _scalev(self, settings=None) -> ScalevClient:
+        return ScalevClient(settings if settings is not None else self.settings)
+
+    def _record_last_sync(self, shopee_synced: bool = False, scalev_synced: bool = False) -> None:
         now = datetime.now()
         self.settings["shopee_last_sync_at"] = now.strftime("%Y-%m-%d %H:%M:%S")
         if shopee_synced:
             self.settings["shopee_last_sync_ts"] = int(time.time())
+        if scalev_synced:
+            self.settings["scalev_last_sync_at"] = now.strftime("%Y-%m-%d %H:%M:%S")
+            self.settings["scalev_last_sync_ts"] = int(time.time())
         save_settings(self.settings)
         self._refresh_last_sync_label()
 
@@ -3050,25 +3104,149 @@ class MainWindow(QMainWindow):
             short_txt = f"Diperbarui {format_date_short(dt.date())[:6]} {dt.strftime('%H:%M')}"
         self._lbl_last_sync.setText(short_txt)
         mins = max(1, int(self.settings.get("shopee_auto_sync_minutes", 2) or 2))
-        auto_on = bool(self.settings.get("shopee_auto_sync_enabled", True)) and self._shopee().authorised()
-        auto_note = f"Auto Shopee tiap {mins} menit" if auto_on else "Auto Shopee nonaktif"
+        shp_on = bool(self.settings.get("shopee_auto_sync_enabled", True)) and self._shopee().authorised()
+        scl_on = bool(self.settings.get("scalev_auto_sync_enabled", True)) and self._scalev().configured()
+        auto_note = f"Auto-sync tiap {mins} menit" if (shp_on or scl_on) else "Auto-sync API nonaktif"
         self._lbl_last_sync.setToolTip(
             f"Terakhir diperbarui: {format_date_short(dt.date())} {dt.strftime('%H:%M')}\n{auto_note}"
         )
         self._lbl_last_sync.show()
 
-    def _auto_sync_shopee_realtime(self):
+    def _run_scalev_sync(
+        self,
+        days: int = 30,
+        max_pages: int = 40,
+        auto: bool = False,
+        on_complete=None,
+    ):
+        if self._scalev_worker is not None:
+            if not auto:
+                QMessageBox.information(self, "Sedang Berjalan", "Proses sinkronisasi Scalev API masih berjalan.")
+            return
+        client = self._scalev()
+        if not client.configured():
+            if callable(on_complete):
+                on_complete()
+            return
+
+        w = ScalevSyncWorker(self.db, client, days=days, max_pages=max_pages)
+        self._scalev_worker = w
+        self._active_workers.add(w)
+        self._refresh_batch_button_state()
+        if not auto:
+            self._sync_prog.setRange(0, 0)
+            self._sync_lbl.setText("Menarik data customer dari Scalev API...")
+            self._sync_banner.show()
+        sync_res = {"upd": 0, "resis": []}
+
+        def on_sync_completed(_new_cnt: int, upd_cnt: int, resis: list):
+            sync_res["upd"] = upd_cnt
+            sync_res["resis"] = list(resis)
+
+        def on_done(msg: str):
+            self._active_workers.discard(w)
+            if self._scalev_worker is w:
+                self._scalev_worker = None
+            if not auto:
+                self._sync_banner.hide()
+            self._refresh_batch_button_state()
+            if not w.cancelled:
+                self._record_last_sync(scalev_synced=True)
+            if sync_res["upd"] > 0:
+                self.reload()
+                self.statusBar().showMessage(msg)
+            elif not auto:
+                self.statusBar().showMessage(msg)
+            if not w.cancelled and callable(on_complete):
+                on_complete()
+
+        def on_err(msg: str):
+            self._active_workers.discard(w)
+            if self._scalev_worker is w:
+                self._scalev_worker = None
+            if not auto:
+                self._sync_banner.hide()
+            self._refresh_batch_button_state()
+            self.statusBar().showMessage(f"Scalev API: {msg}")
+            if not auto and on_complete is None:
+                QMessageBox.warning(self, "Gagal Sinkron Scalev API", msg)
+            if callable(on_complete):
+                on_complete()
+
+        if not auto:
+            w.signals.progress.connect(self._sync_lbl.setText)
+        w.signals.sync_completed.connect(on_sync_completed)
+        w.signals.finished.connect(on_done)
+        w.signals.error.connect(on_err)
+        self.pool.start(w)
+
+    def sync_scalev(self):
+        client = self._scalev()
+        if not client.configured():
+            QMessageBox.information(
+                self,
+                "Scalev API Belum Diatur",
+                "Isi API Key Scalev (read-only scope: order:list, order:read) di Pengaturan > Scalev API terlebih dahulu.",
+            )
+            self.open_settings()
+            return
+        days = max(1, int(self.settings.get("scalev_sync_days", 30) or 30))
+        self._run_scalev_sync(days=days, max_pages=40, auto=False)
+
+    def _auto_sync_shopee_realtime(
+        self,
+        force_lookback_hours: int = 0,
+        chain_scalev: bool = True,
+        chain_track: bool = False,
+        manual: bool = False,
+    ):
         if self._sync_worker is not None:
             return
         client = self._shopee()
-        if not client.authorised() or not self.settings.get("shopee_auto_sync_enabled", True):
+        shp_enabled = bool(client.authorised() and (manual or self.settings.get("shopee_auto_sync_enabled", True)))
+        scl_enabled = bool(
+            chain_scalev
+            and self._scalev().configured()
+            and (manual or self.settings.get("scalev_auto_sync_enabled", True))
+        )
+
+        def _finish_without_shopee():
+            next_track = (
+                lambda: self.track_rows(self.db.sync_queue_resis(include_all_active=True), auto=not manual)
+            ) if chain_track else None
+            if scl_enabled:
+                scl_days = max(1, int(self.settings.get("scalev_sync_days", 30) or 30))
+                self._run_scalev_sync(
+                    days=scl_days if manual else min(7, scl_days),
+                    max_pages=40 if manual else 8,
+                    auto=not manual,
+                    on_complete=next_track,
+                )
+            elif callable(next_track):
+                next_track()
+
+        if not shp_enabled:
+            _finish_without_shopee()
             return
 
+        now_ts = int(time.time())
         last_ts = int(self.settings.get("shopee_last_sync_ts") or 0)
-        since_ts = max(0, last_ts - 300) if last_ts > 0 else max(0, int(time.time()) - 86400)
-        w = ShopeeSyncWorker(self.db, client, days=1, since_ts=since_ts, time_range_field="update_time")
+        if force_lookback_hours > 0:
+            since_ts = max(0, now_ts - force_lookback_hours * 3600)
+        elif last_ts > 0:
+            since_ts = max(0, min(last_ts - 900, now_ts - 7200))
+        else:
+            since_ts = max(0, now_ts - 86400)
+        days_span = max(1, (now_ts - since_ts + 86399) // 86400)
+
+        w = ShopeeSyncWorker(self.db, client, days=days_span, since_ts=since_ts, time_range_field="both")
         self._sync_worker = w
         self._active_workers.add(w)
+        self._refresh_batch_button_state()
+        if manual:
+            self._sync_prog.setRange(0, 0)
+            self._sync_lbl.setText("Menarik pesanan terbaru dari Shopee API...")
+            self._sync_banner.show()
         sync_res = {"new": 0, "upd": 0, "resis": []}
 
         def on_sync_completed(new_cnt: int, upd_cnt: int, resis: list):
@@ -3080,13 +3258,33 @@ class MainWindow(QMainWindow):
             self._active_workers.discard(w)
             if self._sync_worker is w:
                 self._sync_worker = None
-            if not w.cancelled:
-                self._record_last_sync(shopee_synced=True)
+            if manual:
+                self._sync_banner.hide()
+            self._refresh_batch_button_state()
+            if w.cancelled:
+                self.statusBar().showMessage(msg)
+                return
+            self._record_last_sync(shopee_synced=True)
             if sync_res["new"] > 0 or sync_res["upd"] > 0:
                 self.reload()
                 self.statusBar().showMessage(
                     f"Shopee realtime: {sync_res['new']} pesanan baru, {sync_res['upd']} diperbarui."
                 )
+
+            def _trigger_track():
+                if chain_track:
+                    q_rows = self.db.sync_queue_resis(
+                        max_age_minutes=60,
+                        include_all_active=manual,
+                    )
+                    if q_rows:
+                        if self._batch_worker is None:
+                            self.track_rows(q_rows, auto=not manual)
+                        else:
+                            self._pending_track_resis.update(r["resi"] for r in q_rows)
+                    elif manual:
+                        self.statusBar().showMessage("Semua pesanan Shopee, Scalev & kurir sudah sinkron.")
+                    return
                 rows_to_track = [
                     r for r in (self.db.get(resi) for resi in sync_res["resis"])
                     if r is not None and not str(r["resi"] or "").startswith("ORDER-")
@@ -3097,12 +3295,30 @@ class MainWindow(QMainWindow):
                     else:
                         self._pending_track_resis.update(r["resi"] for r in rows_to_track)
 
+            if scl_enabled:
+                scl_days = max(1, int(self.settings.get("scalev_sync_days", 30) or 30))
+                self._run_scalev_sync(
+                    days=scl_days if manual else min(7, scl_days),
+                    max_pages=40 if manual else 8,
+                    auto=not manual,
+                    on_complete=_trigger_track,
+                )
+            else:
+                _trigger_track()
+
         def on_err(msg):
             self._active_workers.discard(w)
             if self._sync_worker is w:
                 self._sync_worker = None
+            if manual:
+                self._sync_banner.hide()
+            self._refresh_batch_button_state()
             self.statusBar().showMessage(f"Auto-sync Shopee tertunda: {msg}")
+            if manual or chain_track:
+                _finish_without_shopee()
 
+        if manual:
+            w.signals.progress.connect(self._sync_lbl.setText)
         w.signals.sync_completed.connect(on_sync_completed)
         w.signals.finished.connect(on_done)
         w.signals.error.connect(on_err)
@@ -3193,7 +3409,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Gagal Menyimpan Template", f"File tidak dapat disimpan:\n\n{e}")
 
     def open_settings(self):
-        d = SettingsDialog(self.settings, lambda s: self._shopee(s), self)
+        d = SettingsDialog(self.settings, lambda s: self._shopee(s), self, scalev_factory=lambda s: self._scalev(s))
         if d.exec():
             self.settings = d.result_settings()
             save_settings(self.settings)
@@ -3210,12 +3426,9 @@ class MainWindow(QMainWindow):
             self.timer.stop()
         if hasattr(self, "_shopee_sync_timer") and self._shopee_sync_timer is not None:
             shp_mins = int(self.settings.get("shopee_auto_sync_minutes") or 0)
-            if (
-                self._auto_sync_enabled
-                and self.settings.get("shopee_auto_sync_enabled", True)
-                and shp_mins > 0
-                and self._shopee().authorised()
-            ):
+            shp_auto = bool(self.settings.get("shopee_auto_sync_enabled", True)) and self._shopee().authorised()
+            scl_auto = bool(self.settings.get("scalev_auto_sync_enabled", True)) and self._scalev().configured()
+            if self._auto_sync_enabled and shp_mins > 0 and (shp_auto or scl_auto):
                 self._shopee_sync_timer.start(max(1, shp_mins) * 60 * 1000)
             else:
                 self._shopee_sync_timer.stop()
@@ -3356,6 +3569,8 @@ class MainWindow(QMainWindow):
             self._single_worker.cancelled = True
         if self._sync_worker is not None:
             self._sync_worker.cancelled = True
+        if self._scalev_worker is not None:
+            self._scalev_worker.cancelled = True
         for w in list(self._active_workers):
             if hasattr(w, "cancelled"):
                 w.cancelled = True

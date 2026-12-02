@@ -34,6 +34,7 @@ from .config import assets_dir
 from .couriers import detect_courier, normalize_resi
 from .icons import svg_icon
 from .models import COURIERS, format_date_short, resolve_date_range
+from .scalev_api import ScalevClient
 from .theme import apply_windows_titlebar_theme, get_tokens
 
 ICON_PATH = assets_dir() / "icon.png"
@@ -143,10 +144,11 @@ class AddDialog(QDialog):
 
 
 class SettingsDialog(QDialog):
-    def __init__(self, settings: dict, shopee_client_factory, parent=None):
+    def __init__(self, settings: dict, shopee_client_factory, parent=None, scalev_factory=None):
         super().__init__(parent)
         self.s = dict(settings)
         self.factory = shopee_client_factory
+        self.scalev_factory = scalev_factory or (lambda s: ScalevClient(s))
         self._is_dark = _parent_is_dark(parent)
         self.setWindowTitle("Pengaturan ResiTrack")
         if ICON_PATH.exists():
@@ -368,6 +370,86 @@ class SettingsDialog(QDialog):
         shp_scroll.setWidget(w_shp)
         tabs.addTab(shp_scroll, svg_icon("shopping-bag", t["text_secondary"], 15), "Shopee API")
 
+        # ---- Tab 4: Scalev Open API v3
+        scl_scroll = QScrollArea()
+        scl_scroll.setWidgetResizable(True)
+        scl_scroll.setFrameShape(QFrame.NoFrame)
+        scl_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+
+        w_scl = QWidget()
+        v_scl = QVBoxLayout(w_scl)
+        v_scl.setSizeConstraint(QLayout.SetMinimumSize)
+        v_scl.setContentsMargins(18, 18, 18, 18)
+        v_scl.setSpacing(14)
+
+        scl_card = QFrame()
+        scl_card.setObjectName("InfoCard")
+        sc_lay = QVBoxLayout(scl_card)
+        sc_lay.setContentsMargins(14, 12, 14, 12)
+        info_scl = QLabel(
+            "Sambungkan <b>Scalev Open API v3</b> agar nama, nomor HP, tujuan &amp; alamat customer "
+            "dilengkapi otomatis secara realtime.<br>"
+            "Buat API Key di dashboard Scalev (<i>Settings &gt; Developers &gt; Create API Key</i>) dengan akses <b>Read-Only</b>:<br>"
+            "• <b>Wajib:</b> <code>order:list</code>, <code>order:read</code><br>"
+            "• <b>Opsional (disarankan):</b> <code>customer:list</code>, <code>customer:read</code>, <code>business:read</code><br>"
+            "• Tidak perlu centang <code>create</code> / <code>update</code> / <code>delete</code> / <code>change_status</code> / pixel / WABA."
+        )
+        info_scl.setWordWrap(True)
+        sc_lay.addWidget(info_scl)
+        v_scl.addWidget(scl_card)
+
+        f_scl = QFormLayout()
+        _style_form(f_scl)
+
+        self.scalev_key = QLineEdit(str(self.s.get("scalev_api_key", "")))
+        self.scalev_key.setCursor(Qt.IBeamCursor)
+        self.scalev_key.setMinimumHeight(36)
+        self.scalev_key.setEchoMode(QLineEdit.PasswordEchoOnEdit)
+        self.scalev_key.setPlaceholderText("Tempel API Key Scalev (Bearer token)")
+
+        self.scalev_host = QLineEdit(str(self.s.get("scalev_api_host", "https://api.scalev.com")))
+        self.scalev_host.setCursor(Qt.IBeamCursor)
+        self.scalev_host.setMinimumHeight(36)
+        self.scalev_host.setPlaceholderText("https://api.scalev.com")
+
+        self.scalev_auto_sync = QCheckBox("Sinkron otomatis nama, no. HP && alamat customer dari Scalev API")
+        self.scalev_auto_sync.setCursor(Qt.PointingHandCursor)
+        self.scalev_auto_sync.setChecked(bool(self.s.get("scalev_auto_sync_enabled", True)))
+
+        self.scalev_sync_days = QSpinBox()
+        self.scalev_sync_days.setCursor(Qt.IBeamCursor)
+        self.scalev_sync_days.setMinimumHeight(36)
+        self.scalev_sync_days.setRange(1, 365)
+        self.scalev_sync_days.setSuffix(" hari")
+        self.scalev_sync_days.setValue(max(1, int(self.s.get("scalev_sync_days", 30) or 30)))
+
+        f_scl.addRow("API Key Scalev:", self.scalev_key)
+        f_scl.addRow("Host Scalev API:", self.scalev_host)
+        f_scl.addRow("", self.scalev_auto_sync)
+        f_scl.addRow("Rentang tarik:", self.scalev_sync_days)
+        v_scl.addLayout(f_scl)
+
+        scl_test_card = QFrame()
+        scl_test_card.setObjectName("InfoCard")
+        st_lay = QHBoxLayout(scl_test_card)
+        st_lay.setContentsMargins(16, 12, 16, 12)
+        st_lay.setSpacing(10)
+        self.scalev_state = QLabel()
+        self.btn_test_scalev = QPushButton("Tes Koneksi Scalev")
+        self.btn_test_scalev.setObjectName("SecondaryBtn")
+        self.btn_test_scalev.setCursor(Qt.PointingHandCursor)
+        self.btn_test_scalev.setMinimumHeight(34)
+        self.btn_test_scalev.clicked.connect(self.test_scalev)
+        st_lay.addWidget(self.scalev_state)
+        st_lay.addStretch(1)
+        st_lay.addWidget(self.btn_test_scalev)
+        v_scl.addWidget(scl_test_card)
+        v_scl.addStretch(1)
+
+        self._update_scalev_state()
+        scl_scroll.setWidget(w_scl)
+        tabs.addTab(scl_scroll, svg_icon("user", t["text_secondary"], 15), "Scalev API")
+
         # Bottom Buttons
         lay = QVBoxLayout(self)
         lay.setContentsMargins(20, 18, 20, 18)
@@ -415,6 +497,43 @@ class SettingsDialog(QDialog):
         self.s["shopee_use_tracking_api"] = self.use_trk.isChecked()
         self.s["shopee_auto_sync_enabled"] = self.shopee_auto_sync.isChecked()
         self.s["shopee_auto_sync_minutes"] = max(1, int(self.shopee_sync_interval.value()))
+
+        self.s["scalev_api_key"] = self.scalev_key.text().strip()
+        self.s["scalev_api_host"] = (self.scalev_host.text().strip() or "https://api.scalev.com").rstrip("/")
+        self.s["scalev_auto_sync_enabled"] = self.scalev_auto_sync.isChecked()
+        self.s["scalev_sync_days"] = max(1, int(self.scalev_sync_days.value()))
+
+    def _update_scalev_state(self):
+        t = get_tokens(self._is_dark)
+        configured = bool(self.scalev_key.text().strip()) if hasattr(self, "scalev_key") else bool(self.s.get("scalev_api_key"))
+        if configured:
+            bg = "#0E2D1C" if self._is_dark else "#F0FDF4"
+            fg = "#86EFAC" if self._is_dark else "#15803D"
+            self.scalev_state.setText("API Key terisi")
+            self.scalev_state.setStyleSheet(
+                f"background-color: {bg}; color: {fg}; border-radius: 8px; "
+                "padding: 3px 9px; font-size: 11px; font-weight: 600;"
+            )
+        else:
+            self.scalev_state.setText("Belum dikonfigurasi")
+            self.scalev_state.setStyleSheet(
+                f"background-color: {t['bg_surface']}; color: {t['text_muted']}; "
+                f"border: 1px solid {t['border_hairline']}; border-radius: 8px; "
+                "padding: 3px 9px; font-size: 11px; font-weight: 600;"
+            )
+
+    def test_scalev(self):
+        self._collect()
+        self._update_scalev_state()
+        c = self.scalev_factory(self.s)
+        if c is None or not c.configured():
+            QMessageBox.warning(self, "Scalev API", "Isi API Key Scalev terlebih dahulu.")
+            return
+        try:
+            msg = c.test_connection()
+            QMessageBox.information(self, "Scalev API Terhubung", msg)
+        except Exception as e:
+            QMessageBox.critical(self, "Koneksi Scalev Gagal", str(e))
 
     def _update_state(self):
         t = get_tokens(self._is_dark)
