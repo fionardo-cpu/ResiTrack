@@ -775,3 +775,53 @@ class ShopeeSyncDialog(QDialog):
         if span > 90:
             txt += " · rentang panjang bisa memakan waktu lebih lama"
         self._lbl_summary.setText(txt)
+
+
+class TextPromptDialog(QDialog):
+    """Minimalist themed single-line text prompt with consistent IBeam & PointingHand cursors."""
+
+    def __init__(self, parent=None, title: str = "Ubah Data", label: str = "", text: str = "", placeholder: str = ""):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        if ICON_PATH.exists():
+            self.setWindowIcon(QIcon(str(ICON_PATH)))
+        self.setMinimumWidth(400)
+        is_dark = _parent_is_dark(parent)
+        apply_windows_titlebar_theme(self, is_dark)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(12)
+
+        if label:
+            lbl = QLabel(label)
+            lbl.setWordWrap(True)
+            lay.addWidget(lbl)
+
+        self.input = QLineEdit(text)
+        self.input.setMinimumHeight(36)
+        self.input.setClearButtonEnabled(True)
+        if placeholder:
+            self.input.setPlaceholderText(placeholder)
+        lay.addWidget(self.input)
+
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        ok_btn = bb.button(QDialogButtonBox.Ok)
+        cancel_btn = bb.button(QDialogButtonBox.Cancel)
+        ok_btn.setText("Simpan")
+        cancel_btn.setText("Batal")
+        ok_btn.setObjectName("PrimaryBtn")
+        cancel_btn.setObjectName("SecondaryBtn")
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+        apply_ui_cursors(self)
+        self.input.setFocus()
+        self.input.selectAll()
+
+    @classmethod
+    def get_text(cls, parent, title: str, label: str, text: str = "", placeholder: str = "") -> tuple[str, bool]:
+        dlg = cls(parent, title=title, label=label, text=text, placeholder=placeholder)
+        ok = dlg.exec() == QDialog.Accepted
+        return dlg.input.text(), ok

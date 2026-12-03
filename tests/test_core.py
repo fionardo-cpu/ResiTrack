@@ -1755,11 +1755,13 @@ def test_shopee_realtime_incremental_sync_and_last_updated_label():
         raise AssertionError(f"Unexpected API call {path}")
 
     with mock.patch.object(c, "get", side_effect=fake_get):
-        recs = c.sync(days=1, since_ts=1795000000, time_range_field="update_time")
+        import time as _t
+        recent_ts = int(_t.time()) - 3600
+        recs = c.sync(days=1, since_ts=recent_ts, time_range_field="update_time")
     assert recs == []
     assert len(calls) == 1
     assert calls[0][1]["time_range_field"] == "update_time"
-    assert calls[0][1]["time_from"] == 1795000000
+    assert calls[0][1]["time_from"] == recent_ts
 
     # 3. ShopeeSyncWorker emits sync_completed with new/updated counts & changed_resis
     with mock.patch.object(c, "sync", return_value=[
@@ -3966,10 +3968,69 @@ def test_escrow_release_contextual_date_filter_dual_calendar_ui_fit_and_note_edi
                 assert not mw_mod.BuyerCellDelegate.note_edit_rect(cell_r, row_init, win.table.font()).isEmpty()
 
                 # Custom note saved via _edit_customer_note replaces blank/censored subtitle
-                with mock.patch.object(mw_mod.QInputDialog, "getText", return_value=("Orderan asli Shopee", True)):
+                with mock.patch.object(mw_mod.TextPromptDialog, "get_text", return_value=("Orderan asli Shopee", True)):
                     win._edit_customer_note("SPX_BLANK_CUST")
                 row_blank_upd = win.db.get("SPX_BLANK_CUST")
                 assert mw_mod.BuyerCellDelegate.display_sub_info(row_blank_upd) == ("Orderan asli Shopee", False, True)
+
+                # TextPromptDialog cursors: IBeam on input, PointingHand on clear/Simpan/Batal buttons
+                from PySide6.QtWidgets import QDialogButtonBox, QToolButton
+                from resitrack.dialogs import TextPromptDialog
+                tdlg = TextPromptDialog(win, title="Catatan Orderan", label="Catatan:", text="abc")
+                tdlg.show()
+                app.processEvents()
+                assert tdlg.input.cursor().shape() == mw_mod.Qt.IBeamCursor
+                clr_tbs = [tb for tb in tdlg.input.findChildren(QToolButton) if tb.defaultAction() and tb.defaultAction().objectName() == "_q_qlineeditclearaction"]
+                assert clr_tbs and clr_tbs[0].cursor().shape() == mw_mod.Qt.PointingHandCursor
+                tbb = tdlg.findChild(QDialogButtonBox)
+                assert tbb.button(QDialogButtonBox.Ok).cursor().shape() == mw_mod.Qt.PointingHandCursor
+                assert tbb.button(QDialogButtonBox.Cancel).cursor().shape() == mw_mod.Qt.PointingHandCursor
+                tdlg.close()
+
+                # HoverTableView element-only hand cursor & click-to-open-detail (whitespace stays ArrowCursor & doesn't open)
+                from PySide6.QtCore import QPoint, QPointF
+                from PySide6.QtGui import QMouseEvent
+                win._on_nav_clicked("", "")
+                app.processEvents()
+                win.close_inspector(save=False)
+                assert win.inspector.isHidden()
+
+                idx0 = win.proxy.index(0, mw_mod.COL["buyer"])
+                vr0 = win.table.visualRect(idx0)
+                pt_text = vr0.topLeft() + QPoint(24, 18)
+                pt_empty = QPoint(vr0.right() - 4, vr0.center().y())
+
+                # Empty whitespace -> ArrowCursor & click does NOT open inspector
+                app.sendEvent(win.table.viewport(), QMouseEvent(
+                    QMouseEvent.Type.MouseMove, QPointF(pt_empty), QPointF(pt_empty),
+                    mw_mod.Qt.NoButton, mw_mod.Qt.NoButton, mw_mod.Qt.NoModifier,
+                ))
+                assert win.table.viewport().cursor().shape() == mw_mod.Qt.ArrowCursor
+                app.sendEvent(win.table.viewport(), QMouseEvent(
+                    QMouseEvent.Type.MouseButtonPress, QPointF(pt_empty), QPointF(pt_empty),
+                    mw_mod.Qt.LeftButton, mw_mod.Qt.LeftButton, mw_mod.Qt.NoModifier,
+                ))
+                app.sendEvent(win.table.viewport(), QMouseEvent(
+                    QMouseEvent.Type.MouseButtonRelease, QPointF(pt_empty), QPointF(pt_empty),
+                    mw_mod.Qt.LeftButton, mw_mod.Qt.NoButton, mw_mod.Qt.NoModifier,
+                ))
+                assert win.inspector.isHidden()
+
+                # Text element -> PointingHandCursor & click opens inspector
+                app.sendEvent(win.table.viewport(), QMouseEvent(
+                    QMouseEvent.Type.MouseMove, QPointF(pt_text), QPointF(pt_text),
+                    mw_mod.Qt.NoButton, mw_mod.Qt.NoButton, mw_mod.Qt.NoModifier,
+                ))
+                assert win.table.viewport().cursor().shape() == mw_mod.Qt.PointingHandCursor
+                app.sendEvent(win.table.viewport(), QMouseEvent(
+                    QMouseEvent.Type.MouseButtonPress, QPointF(pt_text), QPointF(pt_text),
+                    mw_mod.Qt.LeftButton, mw_mod.Qt.LeftButton, mw_mod.Qt.NoModifier,
+                ))
+                app.sendEvent(win.table.viewport(), QMouseEvent(
+                    QMouseEvent.Type.MouseButtonRelease, QPointF(pt_text), QPointF(pt_text),
+                    mw_mod.Qt.LeftButton, mw_mod.Qt.NoButton, mw_mod.Qt.NoModifier,
+                ))
+                assert win.inspector.isVisible()
 
                 # Inspector width & right-edge non-clipping + Tgl Dana Cair
                 win._select_and_focus_resi("SPXID_PAYOUT_01")

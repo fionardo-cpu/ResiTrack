@@ -69,7 +69,7 @@ from . import __version__, importer
 from .config import assets_dir, load_settings, save_settings
 from .db import DB
 from .calendar_picker import DualCalendarRangeWidget
-from .dialogs import AddDialog, SettingsDialog, ShopeeSyncDialog
+from .dialogs import AddDialog, SettingsDialog, ShopeeSyncDialog, TextPromptDialog
 from .icons import svg_icon, svg_pixmap
 from .inspector import InspectorPanel
 from .models import (
@@ -249,6 +249,29 @@ class BuyerCellDelegate(_BaseRowDelegate):
         tw = min(max_txt_w, fm.horizontalAdvance(elided))
         return QRect(r.left() + tw + 4, y, 18, 16)
 
+    @staticmethod
+    def detail_hit_rects(cell_rect: QRect, row_dict, base_font: QFont) -> list[QRect]:
+        """Exact bounding rects of clickable text elements that open the right inspector."""
+        r = cell_rect.adjusted(16, 10, -10, -10)
+        buyer = BuyerCellDelegate._field(row_dict, "buyer_username") or "Tanpa Username"
+        f_top = QFont(base_font)
+        f_top.setPointSize(10)
+        f_top.setBold(bool(BuyerCellDelegate._field(row_dict, "buyer_username")))
+        fm1 = QFontMetrics(f_top)
+        w1 = min(r.width(), fm1.horizontalAdvance(fm1.elidedText(buyer, Qt.ElideRight, r.width())))
+        rects = [QRect(r.left(), r.top(), max(1, w1), 20)]
+
+        sub_txt, is_full, show_edit = BuyerCellDelegate.display_sub_info(row_dict)
+        if sub_txt:
+            f_sub = QFont(base_font)
+            f_sub.setPointSizeF(8.5)
+            fm2 = QFontMetrics(f_sub)
+            max_w = max(0, r.width() - 20) if show_edit else r.width()
+            w2 = min(max_w, fm2.horizontalAdvance(fm2.elidedText(sub_txt, Qt.ElideRight, max_w)))
+            if w2 > 0:
+                rects.append(QRect(r.left(), r.top() + 21, w2, 18))
+        return rects
+
     def paint(self, painter: QPainter, option, index):
         painter.save()
         self._paint_row_bg(painter, option, index, draw_left_bar=True)
@@ -327,6 +350,45 @@ class ResiCellDelegate(_BaseRowDelegate):
         btn_x = r.left() + text_w + 5
         btn_y = r.top()
         return QRect(btn_x, btn_y, 20, 20)
+
+    @staticmethod
+    def detail_hit_rects(cell_rect: QRect, row_dict: dict, base_font: QFont) -> list[QRect]:
+        """Exact bounding rects of clickable resi/tag/subtext elements that open the right inspector."""
+        r = cell_rect.adjusted(10, 10, -10, -10)
+        resi = row_dict.get("resi") or "-"
+        has_copy = bool(resi and resi != "-")
+        f_resi = QFont("Consolas", 9.5, QFont.DemiBold)
+        fm_r = QFontMetrics(f_resi)
+        max_text_w = (r.width() - 26) if has_copy else r.width()
+        elided_r = fm_r.elidedText(resi, Qt.ElideRight, max_text_w)
+        text_w = min(max_text_w, fm_r.horizontalAdvance(elided_r))
+        rects = [QRect(r.left(), r.top(), max(1, text_w), 20)]
+
+        x = r.left()
+        y_bot = r.top() + 22
+        courier = (row_dict.get("courier") or "").upper()
+        if courier:
+            f_tag = QFont(base_font)
+            f_tag.setPointSize(7.5)
+            f_tag.setBold(True)
+            x += QFontMetrics(f_tag).horizontalAdvance(courier) + 12 + 6
+        pm_lbl = payment_short_label((row_dict.get("payment_method") or "").strip())
+        if pm_lbl:
+            f_ptag = QFont(base_font)
+            f_ptag.setPointSize(7.5)
+            f_ptag.setBold(True)
+            x += QFontMetrics(f_ptag).horizontalAdvance(pm_lbl) + 10 + 6
+        f_sub = QFont(base_font)
+        f_sub.setPointSize(8.5)
+        fm_s = QFontMetrics(f_sub)
+        rem_w = max(10, r.right() - x)
+        sub_label = ResiCellDelegate.sub_label_text(row_dict, rem_w, fm_s)
+        if sub_label:
+            x += min(rem_w, fm_s.horizontalAdvance(sub_label))
+        used_w = x - r.left()
+        if used_w > 0:
+            rects.append(QRect(r.left(), y_bot, used_w, 17))
+        return rects
 
     def paint(self, painter: QPainter, option, index):
         painter.save()
@@ -441,6 +503,32 @@ class StatusPillDelegate(_BaseRowDelegate):
         if dw < 44:
             return QRect()
         return QRect(x_sub, y_sub, dw, 15)
+
+    @staticmethod
+    def detail_hit_rects(cell_rect: QRect, row_dict: dict, status: str, base_font: QFont) -> list[QRect]:
+        """Exact bounding rect of the clickable status pill (and RTS lifecycle label) to open inspector."""
+        f_pill = QFont(base_font)
+        f_pill.setPointSize(8.5)
+        f_pill.setBold(True)
+        fm = QFontMetrics(f_pill)
+        short_lbl = status_style(status or ST_UNKNOWN, False)[3]
+        is_rts = status in RTS_STATUSES
+        is_dup = int(row_dict.get("_dup_count") or 0) >= 2
+        two_line = is_rts or is_dup
+        pill_w = min(cell_rect.width() - 12, fm.horizontalAdvance(short_lbl) + 32)
+        pill_h = 24 if two_line else 26
+        px = cell_rect.left() + 10
+        py = (cell_rect.top() + 8) if two_line else (cell_rect.top() + (cell_rect.height() - pill_h) // 2)
+        rects = [QRect(px, py, max(1, pill_w), pill_h)]
+        if is_rts:
+            lc = row_lifecycle(row_dict)
+            lc_lbl = "Selesai" if lc == CAT_FINISHED else "Berjalan"
+            f_sub = QFont(base_font)
+            f_sub.setPointSize(7.5)
+            f_sub.setBold(lc == CAT_ACTIVE)
+            lw = QFontMetrics(f_sub).horizontalAdvance(lc_lbl)
+            rects.append(QRect(px + 4, py + pill_h + 3, max(1, lw), 15))
+        return rects
 
     def paint(self, painter: QPainter, option, index):
         painter.save()
@@ -580,13 +668,56 @@ class EventCellDelegate(_BaseRowDelegate):
                          fm2.elidedText(sub_text, Qt.ElideRight, r.width()))
         painter.restore()
 
+    @staticmethod
+    def detail_hit_rects(cell_rect: QRect, d: dict, base_font: QFont) -> list[QRect]:
+        """Exact bounding rects of clickable event text elements that open the right inspector."""
+        r = cell_rect.adjusted(10, 10, -16, -10)
+        last_ev = (d.get("last_event") or "").strip()
+        err = (d.get("error") or "").strip()
+        last_time = (d.get("last_event_time") or "").strip()
+        last_checked = (d.get("last_checked") or "").strip()
+        src = (d.get("tracking_source") or "").strip()
+        c_reason = (d.get("cancel_reason") or "").strip()
+        top_text = last_ev or err or c_reason or "Belum dicek ke kurir"
+
+        f_top = QFont(base_font)
+        f_top.setPointSize(9.5)
+        fm1 = QFontMetrics(f_top)
+        w1 = min(r.width(), fm1.horizontalAdvance(fm1.elidedText(top_text, Qt.ElideRight, r.width())))
+        rects = [QRect(r.left(), r.top(), max(1, w1), 20)]
+
+        parts = []
+        if not last_ev and not err and c_reason:
+            if not c_reason.lower().startswith("dibatalkan"):
+                c_by = (d.get("cancel_by") or "").strip()
+                actor_map = {"buyer": "Pembeli", "system": "Sistem", "seller": "Penjual"}
+                actor = actor_map.get(c_by.lower(), c_by) or (
+                    "Sistem" if effective_status(d) == ST_CANCELED_SYSTEM else "Pembeli"
+                )
+                parts.append(f"Dibatalkan oleh {actor}")
+        if last_time:
+            parts.append(last_time)
+        elif last_checked:
+            parts.append(f"Dicek {last_checked}")
+        if src:
+            parts.append(src)
+        sub_text = " · ".join(parts) if parts else "Otomatis disinkronkan"
+
+        f_sub = QFont(base_font)
+        f_sub.setPointSize(8.5)
+        fm2 = QFontMetrics(f_sub)
+        w2 = min(r.width(), fm2.horizontalAdvance(fm2.elidedText(sub_text, Qt.ElideRight, r.width())))
+        rects.append(QRect(r.left(), r.top() + 21, max(1, w2), 18))
+        return rects
+
 
 class HoverTableView(QTableView):
-    """QTableView subclass tracking full-row hover, inline copy-resi icons, duplicate badges, and note edits."""
+    """QTableView subclass tracking row hover, element-only hand cursors, copy/dup/note icons, and detail clicks."""
 
     copy_resi_requested = Signal(str)
     duplicate_badge_clicked = Signal(str, QPoint)
     edit_note_requested = Signal(str)
+    detail_open_requested = Signal(object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -597,6 +728,30 @@ class HoverTableView(QTableView):
         self.copied_resi = ""
         self.duplicate_view_mode = False
         self.setMouseTracking(True)
+
+    def _hit_detail_element(self, pos) -> tuple[int, object]:
+        idx = self.indexAt(pos)
+        if not idx.isValid():
+            return -1, None
+        d = self.model().index(idx.row(), 0).data(ROW_DATA_ROLE)
+        if not isinstance(d, dict):
+            return -1, None
+        cell_r = self.visualRect(idx)
+        col = idx.column()
+        if col == COL["buyer"]:
+            rects = BuyerCellDelegate.detail_hit_rects(cell_r, d, self.font())
+        elif col == COL["resi"]:
+            rects = ResiCellDelegate.detail_hit_rects(cell_r, d, self.font())
+        elif col == COL["status"]:
+            status = idx.data(Qt.DisplayRole) or effective_status(d)
+            rects = StatusPillDelegate.detail_hit_rects(cell_r, d, status, self.font())
+        elif col == COL["event"]:
+            rects = EventCellDelegate.detail_hit_rects(cell_r, d, self.font())
+        else:
+            rects = []
+        if any(hr.adjusted(-2, -1, 2, 1).contains(pos) for hr in rects):
+            return idx.row(), idx
+        return -1, None
 
     def _hit_note_edit(self, pos) -> tuple[int, str]:
         idx = self.indexAt(pos)
@@ -657,6 +812,11 @@ class HoverTableView(QTableView):
         copy_row, _resi = self._hit_copy_resi(pos)
         dup_row, _dresi, _drect = self._hit_dup_badge(pos)
         note_row, _nresi = self._hit_note_edit(pos)
+        detail_row, _didx = (
+            (-1, None)
+            if (copy_row != -1 or dup_row != -1 or note_row != -1)
+            else self._hit_detail_element(pos)
+        )
         changed = (
             (new_row != self.hovered_row)
             or (copy_row != self.hovered_copy_row)
@@ -667,8 +827,11 @@ class HoverTableView(QTableView):
         self.hovered_copy_row = copy_row
         self.hovered_dup_row = dup_row
         self.hovered_note_row = note_row
+        over_clickable = (
+            copy_row != -1 or dup_row != -1 or note_row != -1 or detail_row != -1
+        )
         self.viewport().setCursor(
-            Qt.PointingHandCursor if new_row != -1 else Qt.ArrowCursor
+            Qt.PointingHandCursor if over_clickable else Qt.ArrowCursor
         )
         if changed:
             self.viewport().update()
@@ -694,6 +857,11 @@ class HoverTableView(QTableView):
                 )
                 event.accept()
                 return
+            detail_row, detail_idx = self._hit_detail_element(pos)
+            super().mousePressEvent(event)
+            if detail_row != -1 and detail_idx is not None:
+                self.detail_open_requested.emit(detail_idx)
+            return
         super().mousePressEvent(event)
 
     def leaveEvent(self, event):
@@ -2170,10 +2338,10 @@ class MainWindow(QMainWindow):
         self.table.copy_resi_requested.connect(self._copy_resi_inline)
         self.table.duplicate_badge_clicked.connect(self._on_duplicate_badge_clicked)
         self.table.edit_note_requested.connect(self._edit_customer_note)
+        self.table.detail_open_requested.connect(self._on_table_clicked)
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._context_menu)
         self.table.selectionModel().selectionChanged.connect(self._on_table_selection_changed)
-        self.table.clicked.connect(self._on_table_clicked)
         self.table.activated.connect(self._on_table_clicked)
         self._del_shortcut = QShortcut(QKeySequence(Qt.Key_Delete), self.table)
         self._del_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
@@ -3677,7 +3845,7 @@ class MainWindow(QMainWindow):
         m.exec(global_pos)
 
     def _edit(self, row: dict, field: str, label: str):
-        val, ok = QInputDialog.getText(self, "Ubah Data", f"{label}:", text=row.get(field, ""))
+        val, ok = TextPromptDialog.get_text(self, "Ubah Data", f"{label}:", text=row.get(field, ""))
         if ok:
             self.db.update_field(row["resi"], field, val.strip())
             self.refresh_one(row["resi"])
@@ -3701,11 +3869,12 @@ class MainWindow(QMainWindow):
         raw_note = (row["note"] or "").strip()
         cur_note = "" if raw_note.startswith("pkg:") else raw_note
         buyer_lbl = (row["buyer_username"] or "").strip() or resi
-        val, ok = QInputDialog.getText(
+        val, ok = TextPromptDialog.get_text(
             self,
             "Catatan Orderan",
             f"Catatan kecil untuk {buyer_lbl}:",
             text=cur_note,
+            placeholder="Misal: Orderan asli Shopee (bukan Scalev)",
         )
         if ok:
             self.db.update_field(resi, "note", val.strip())
