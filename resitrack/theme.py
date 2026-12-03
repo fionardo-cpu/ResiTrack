@@ -526,13 +526,28 @@ QPushButton#RailUtilBtn {{
     color: {t["text_secondary"]};
     border: 1px solid transparent;
     border-radius: 7px;
-    padding: 4px 8px;
-    font-size: 11.5px;
+    padding: 4px 10px;
+    text-align: left;
+    font-size: 12px;
     font-weight: 500;
 }}
 QPushButton#RailUtilBtn:hover {{
     background-color: {t["bg_subtle"]};
     color: {t["text_primary"]};
+}}
+QPushButton#RailThemeBtn {{
+    background-color: transparent;
+    color: {t["text_muted"]};
+    border: 1px solid transparent;
+    border-radius: 7px;
+    padding: 4px 10px;
+    text-align: left;
+    font-size: 11px;
+    font-weight: 400;
+}}
+QPushButton#RailThemeBtn:hover {{
+    background-color: {t["bg_subtle"]};
+    color: {t["text_secondary"]};
 }}
 
 /* Workspace Checklist Filter Popover & Chips */

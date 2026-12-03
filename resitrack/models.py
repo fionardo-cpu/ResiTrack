@@ -32,6 +32,16 @@ CAT_ACTIVE = "berjalan"
 CAT_FINISHED = "selesai"
 CAT_OTHER = "lainnya"
 FILTER_DUPLICATE = "__DUPLICATE__"
+FILTER_NOTE_SHOPEE = "__NOTE_SHOPEE__"
+FILTER_NOTE_SPAM = "__NOTE_SPAM__"
+
+
+def row_note_tag(row_dict: dict) -> str:
+    """Return user-assigned buyer tag/note (ignoring internal pkg: metadata)."""
+    raw = str(row_dict.get("note") or "").strip()
+    if not raw or raw.startswith("pkg:"):
+        return ""
+    return raw
 
 RTS_STATUSES = {ST_RTS_BALSIS, ST_RTS_REJECTED, ST_RTS_RETURN}
 CANCELED_STATUSES = {ST_CANCELED_BUYER, ST_CANCELED_SYSTEM}

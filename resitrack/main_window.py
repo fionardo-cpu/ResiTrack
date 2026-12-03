@@ -13,6 +13,7 @@ from PySide6.QtCore import (
     QItemSelectionModel,
     QPoint,
     QRect,
+    QSize,
     QSortFilterProxyModel,
     Qt,
     QThreadPool,
@@ -69,7 +70,7 @@ from . import __version__, importer
 from .config import assets_dir, load_settings, save_settings
 from .db import DB
 from .calendar_picker import DualCalendarRangeWidget
-from .dialogs import AddDialog, CustomerNoteDialog, SettingsDialog, ShopeeSyncDialog, TextPromptDialog
+from .dialogs import AddDialog, CustomerNoteDialog, FaqDialog, SettingsDialog, ShopeeSyncDialog, TextPromptDialog
 from .icons import svg_icon, svg_pixmap
 from .inspector import InspectorPanel
 from .models import (
@@ -79,6 +80,8 @@ from .models import (
     CAT_OTHER,
     COURIERS,
     FILTER_DUPLICATE,
+    FILTER_NOTE_SHOPEE,
+    FILTER_NOTE_SPAM,
     RTS_STATUSES,
     ST_CANCELED_BUYER,
     ST_CANCELED_SYSTEM,
@@ -103,6 +106,7 @@ from .models import (
     is_masked_blank,
     payment_short_label,
     recipient_dup_key,
+    row_note_tag,
     resolve_date_range,
     row_contextual_date,
     row_lifecycle,
@@ -983,6 +987,7 @@ class FilterProxy(QSortFilterProxyModel):
         self.category = ""
         self.status = ""
         self.duplicates_only = False
+        self.note_tag_filter: str = ""
         self.duplicate_resis: set[str] = set()
         self.dup_group_resis: set[str] = set()
         self.lifecycles_inc: set[str] = set()
@@ -1015,6 +1020,9 @@ class FilterProxy(QSortFilterProxyModel):
 
         if self.duplicates_only:
             if resi_val not in self.duplicate_resis:
+                return False
+        elif self.note_tag_filter:
+            if row_note_tag(d).lower() != self.note_tag_filter.lower():
                 return False
         else:
             if self.status and row_status != self.status:
@@ -2008,9 +2016,10 @@ class MainWindow(QMainWindow):
         for nav in self.nav_items.values():
             nav.set_theme(is_dark)
 
+        self.btn_faq.setIcon(svg_icon("help", t["text_secondary"], 14))
         self.btn_settings.setIcon(svg_icon("settings", t["text_secondary"], 14))
-        self.btn_theme.setIcon(svg_icon("sun" if is_dark else "moon", t["text_secondary"], 14))
-        self.btn_theme.setText("Terang" if is_dark else "Gelap")
+        self.btn_theme.setIcon(svg_icon("sun" if is_dark else "moon", t["text_muted"], 13))
+        self.btn_theme.setText("Tema: Terang" if is_dark else "Tema: Gelap")
         self._refresh_filter_btn_state()
         if hasattr(self, "_filter_popover"):
             self._filter_popover.set_theme(is_dark)
@@ -2110,6 +2119,8 @@ class MainWindow(QMainWindow):
         add_cat_hdr(CAT_OTHER, "LAINNYA")
         self._err_nav_btn = add_nav(CAT_OTHER, ST_ERROR, "Kendala Lacak", dot_color=STATUS_META[ST_ERROR]["dot"])
         self._dup_nav_btn = add_nav(CAT_OTHER, FILTER_DUPLICATE, "Duplikat", dot_color="#7C3AED")
+        self._note_shopee_nav_btn = add_nav(CAT_OTHER, FILTER_NOTE_SHOPEE, "From Shopee", dot_color="#F97316")
+        self._note_spam_nav_btn = add_nav(CAT_OTHER, FILTER_NOTE_SPAM, "Spam", dot_color="#EF4444")
         self._unk_nav_btn = add_nav(CAT_OTHER, ST_UNKNOWN, "Tidak Diketahui", dot_color=STATUS_META[ST_UNKNOWN]["dot"])
         self._unk_nav_btn.hide()
 
@@ -2118,32 +2129,36 @@ class MainWindow(QMainWindow):
         div_rail = QFrame()
         div_rail.setObjectName("HairlineH")
         r_lay.addWidget(div_rail)
-        r_lay.addSpacing(5)
+        r_lay.addSpacing(6)
 
         self.btn_arch = NavItemButton("__ARCHIVE__", "Arsip", icon_name="archive")
         self.btn_arch.clicked.connect(self._on_archive_toggled)
         r_lay.addWidget(self.btn_arch)
-        r_lay.addSpacing(4)
+        r_lay.addSpacing(2)
 
-        util_row = QHBoxLayout()
-        util_row.setContentsMargins(0, 0, 0, 0)
-        util_row.setSpacing(6)
+        self.btn_faq = QPushButton("Panduan && FAQ")
+        self.btn_faq.setObjectName("RailUtilBtn")
+        self.btn_faq.setCursor(Qt.PointingHandCursor)
+        self.btn_faq.setFixedHeight(30)
+        self.btn_faq.setIconSize(QSize(14, 14))
+        self.btn_faq.clicked.connect(self.open_faq)
+        r_lay.addWidget(self.btn_faq)
 
         self.btn_settings = QPushButton("Pengaturan")
         self.btn_settings.setObjectName("RailUtilBtn")
         self.btn_settings.setCursor(Qt.PointingHandCursor)
         self.btn_settings.setFixedHeight(30)
+        self.btn_settings.setIconSize(QSize(14, 14))
         self.btn_settings.clicked.connect(self.open_settings)
+        r_lay.addWidget(self.btn_settings)
 
-        self.btn_theme = QPushButton("Gelap")
-        self.btn_theme.setObjectName("RailUtilBtn")
+        self.btn_theme = QPushButton("Tema: Gelap")
+        self.btn_theme.setObjectName("RailThemeBtn")
         self.btn_theme.setCursor(Qt.PointingHandCursor)
-        self.btn_theme.setFixedHeight(30)
+        self.btn_theme.setFixedHeight(28)
+        self.btn_theme.setIconSize(QSize(13, 13))
         self.btn_theme.clicked.connect(self.toggle_theme)
-
-        util_row.addWidget(self.btn_settings, 1)
-        util_row.addWidget(self.btn_theme, 1)
-        r_lay.addLayout(util_row)
+        r_lay.addWidget(self.btn_theme)
 
         root.addWidget(rail)
 
@@ -2524,6 +2539,8 @@ class MainWindow(QMainWindow):
                 ST_CANCELED_SYSTEM: "Canceled - Sistem",
                 ST_ERROR: "Kendala Lacak",
                 FILTER_DUPLICATE: "Pesanan Duplikat",
+                FILTER_NOTE_SHOPEE: "From Shopee",
+                FILTER_NOTE_SPAM: "Spam",
                 ST_UNKNOWN: "Tidak Diketahui",
             }
             suffix = " (Selesai)" if (cat_key == CAT_FINISHED and st_key in RTS_STATUSES) else (
@@ -2724,9 +2741,12 @@ class MainWindow(QMainWindow):
     def _filter(self):
         self.proxy.text = self.search.text().strip()
         is_dup_view = (not self.show_archived) and (self.active_status_filter == FILTER_DUPLICATE)
+        is_note_shopee = (not self.show_archived) and (self.active_status_filter == FILTER_NOTE_SHOPEE)
+        is_note_spam = (not self.show_archived) and (self.active_status_filter == FILTER_NOTE_SPAM)
         self.proxy.duplicates_only = is_dup_view
+        self.proxy.note_tag_filter = "Order from Shopee" if is_note_shopee else ("Spam" if is_note_spam else "")
         self.table.duplicate_view_mode = is_dup_view or bool(self._dup_group_resis)
-        if is_dup_view:
+        if is_dup_view or is_note_shopee or is_note_spam:
             self.proxy.category = ""
             self.proxy.status = ""
         else:
@@ -2747,7 +2767,7 @@ class MainWindow(QMainWindow):
         self.proxy.dup_filter = st["dup_filter"]
         self.proxy.date_from = st["date_from"]
         self.proxy.date_to = st["date_to"]
-        basis_st = "" if (self.show_archived or is_dup_view) else self.active_status_filter
+        basis_st = "" if (self.show_archived or is_dup_view or is_note_shopee or is_note_spam) else self.active_status_filter
         self.proxy.date_basis_status = basis_st
         self._filter_popover.set_date_basis(date_filter_basis_label(basis_st))
 
@@ -2879,11 +2899,18 @@ class MainWindow(QMainWindow):
 
         pair_counts: Counter[tuple[str, str]] = Counter()
         cat_counts: Counter[str] = Counter()
+        note_shopee_cnt = 0
+        note_spam_cnt = 0
         for d in all_dicts:
             cat = row_lifecycle(d)
             st = effective_status(d)
             cat_counts[cat] += 1
             pair_counts[(cat, st)] += 1
+            ntag = row_note_tag(d).lower()
+            if ntag == "order from shopee":
+                note_shopee_cnt += 1
+            elif ntag == "spam":
+                note_spam_cnt += 1
 
         total_all = len(all_dicts)
         n_active = cat_counts.get(CAT_ACTIVE, 0)
@@ -2907,6 +2934,10 @@ class MainWindow(QMainWindow):
             self._err_nav_btn.set_accent_badge(err_cnt > 0)
         if hasattr(self, "_dup_nav_btn"):
             self._dup_nav_btn.set_count(len(self._dup_map))
+        if hasattr(self, "_note_shopee_nav_btn"):
+            self._note_shopee_nav_btn.set_count(note_shopee_cnt)
+        if hasattr(self, "_note_spam_nav_btn"):
+            self._note_spam_nav_btn.set_count(note_spam_cnt)
         if hasattr(self, "_unk_nav_btn"):
             unk_cnt = pair_counts.get((CAT_OTHER, ST_UNKNOWN), 0)
             is_unk_active = (self.active_category_filter, self.active_status_filter) == (CAT_OTHER, ST_UNKNOWN)
@@ -3799,6 +3830,10 @@ class MainWindow(QMainWindow):
         except OSError as e:
             QMessageBox.critical(self, "Gagal Menyimpan Template", f"File tidak dapat disimpan:\n\n{e}")
 
+    def open_faq(self):
+        dlg = FaqDialog(self)
+        dlg.exec()
+
     def open_settings(self):
         d = SettingsDialog(self.settings, lambda s: self._shopee(s), self, scalev_factory=lambda s: self._scalev(s))
         if d.exec():
@@ -3929,6 +3964,8 @@ class MainWindow(QMainWindow):
             clean = val.strip()
             self.db.update_field(resi, "note", clean)
             self.refresh_one(resi)
+            self._update_nav_counts()
+            self._filter()
             self.statusBar().showMessage(
                 f"Label orderan disimpan: {clean}" if clean else "Label orderan dihapus."
             )

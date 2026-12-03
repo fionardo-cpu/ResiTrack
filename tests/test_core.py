@@ -4324,6 +4324,107 @@ def test_customer_note_tag_dialog_and_badge():
     assert edit_r.left() > tag_r.right()
 
 
+def test_sidebar_from_shopee_spam_filters_and_faq_dialog():
+    import tempfile
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
+    import resitrack.config as cfg
+    import resitrack.main_window as mw_mod
+    from resitrack.dialogs import FaqDialog
+    from resitrack.models import CAT_OTHER, FILTER_NOTE_SHOPEE, FILTER_NOTE_SPAM, ST_DELIVERED
+
+    app = QApplication.instance() or QApplication([])
+
+    with tempfile.TemporaryDirectory() as td:
+        old_cfg_db, old_cfg_set = cfg.DB_PATH, cfg.SETTINGS_PATH
+        old_load, old_save = mw_mod.load_settings, mw_mod.save_settings
+        cfg.DB_PATH = mw_mod.Path(td) / "rt.db"
+        cfg.SETTINGS_PATH = mw_mod.Path(td) / "settings.json"
+        mw_mod.load_settings = lambda: {"theme": "dark"}
+        mw_mod.save_settings = lambda s: None
+        try:
+            win = mw_mod.MainWindow(auto_sync=False)
+            try:
+                win.db.upsert({
+                    "resi": "SPX_NOTE_1",
+                    "order_sn": "ORD_N1",
+                    "courier": "SPX",
+                    "buyer_username": "b1",
+                    "recipient_name": "A****i",
+                    "recipient_phone": "****11",
+                    "status": ST_DELIVERED,
+                    "note": "Order from Shopee",
+                })
+                win.db.upsert({
+                    "resi": "SPX_NOTE_2",
+                    "order_sn": "ORD_N2",
+                    "courier": "SPX",
+                    "buyer_username": "b2",
+                    "recipient_name": "B****o",
+                    "recipient_phone": "****22",
+                    "status": ST_DELIVERED,
+                    "note": "Spam",
+                })
+                win.db.upsert({
+                    "resi": "SPX_NOTE_3",
+                    "order_sn": "ORD_N3",
+                    "courier": "SPX",
+                    "buyer_username": "b3",
+                    "recipient_name": "C****u",
+                    "recipient_phone": "****33",
+                    "status": ST_DELIVERED,
+                    "note": "Custom VIP",
+                })
+                win.reload()
+                app.processEvents()
+
+                assert win._note_shopee_nav_btn._cnt.text() == "1"
+                assert win._note_spam_nav_btn._cnt.text() == "1"
+
+                win._on_nav_clicked(CAT_OTHER, FILTER_NOTE_SHOPEE)
+                app.processEvents()
+                assert win.proxy.rowCount() == 1
+                assert win.proxy.index(0, mw_mod.COL["resi"]).data() == "SPX_NOTE_1"
+
+                win._on_nav_clicked(CAT_OTHER, FILTER_NOTE_SPAM)
+                app.processEvents()
+                assert win.proxy.rowCount() == 1
+                assert win.proxy.index(0, mw_mod.COL["resi"]).data() == "SPX_NOTE_2"
+
+                # Bottom sidebar layout: Panduan & FAQ, Pengaturan, Tema
+                assert win.btn_faq.objectName() == "RailUtilBtn"
+                assert win.btn_settings.objectName() == "RailUtilBtn"
+                assert win.btn_theme.objectName() == "RailThemeBtn"
+                assert win.btn_theme.height() <= win.btn_settings.height()
+            finally:
+                win.close()
+                win.db.close()
+        finally:
+            cfg.DB_PATH, cfg.SETTINGS_PATH = old_cfg_db, old_cfg_set
+            mw_mod.load_settings, mw_mod.save_settings = old_load, old_save
+
+    # FaqDialog search & category filtering
+    faq = FaqDialog(None)
+    faq.show()
+    app.processEvents()
+    try:
+        assert faq.search_input.cursor().shape() == Qt.IBeamCursor
+        assert faq.close_btn.cursor().shape() == Qt.PointingHandCursor
+        all_vis = sum(1 for _, _, _, c in faq._card_widgets if c.isVisible())
+        assert all_vis == len(faq._card_widgets)
+
+        faq.search_input.setText("spam")
+        app.processEvents()
+        spam_vis = sum(1 for _, _, _, c in faq._card_widgets if c.isVisible())
+        assert 1 <= spam_vis < all_vis
+
+        faq.search_input.setText("zzzz_tidak_ada_xyz")
+        app.processEvents()
+        assert faq._empty_lbl.isVisible()
+    finally:
+        faq.close()
+
+
 if __name__ == "__main__":
     import gc
     from PySide6.QtWidgets import QApplication

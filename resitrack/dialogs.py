@@ -968,3 +968,200 @@ class CustomerNoteDialog(QDialog):
         dlg = cls(parent, buyer_label=buyer_label, current_note=current_note)
         ok = dlg.exec() == QDialog.Accepted
         return dlg.selected_note(), ok
+
+
+FAQ_ITEMS: list[tuple[str, str, str]] = [
+    (
+        "Sinkronisasi",
+        "Bagaimana cara menghubungkan Shopee Open API dan Scalev API?",
+        "Buka Pengaturan di sidebar kiri bawah. Di tab Shopee API, masukkan Partner ID, Partner Key, lalu klik Hubungkan Toko Shopee. Di tab Scalev API, masukkan API Key read-only (scope: order:list, order:read) agar data nama, nomor HP, dan alamat penerima yang disensor Shopee terisi otomatis.",
+    ),
+    (
+        "Sinkronisasi",
+        "Mengapa ada data penerima yang masih disensor (A****i) atau kosong?",
+        "Shopee Open API menyensor sebagian data PII setelah periode tertentu atau pada status tertentu. Saat Scalev API aktif atau file ekspor Scalev diimpor, ResiTrack mencocokkan nomor resi, inisial nama, 2 digit akhir HP, dan jendela waktu pesanan untuk melengkapi data asli.",
+    ),
+    (
+        "Sinkronisasi",
+        "Seberapa sering auto-sync berjalan?",
+        "Secara default auto-sync berjalan setiap 15 menit (dapat diatur di Pengaturan). Saat sinkronisasi berjalan, ResiTrack menarik pembaruan terbaru sekaligus menyegarkan status pesanan aktif lama dan jadwal dana cair dari Shopee.",
+    ),
+    (
+        "Filter & Tanggal",
+        "Tanggal apa yang dipakai saat memfilter rentang tanggal?",
+        "Filter tanggal bersifat kontekstual sesuai menu aktif: menu Selesai · Dana Cair memfilter berdasarkan Tanggal Dana Cair; menu Terkirim memfilter berdasarkan Tanggal Terkirim; menu Canceled memfilter berdasarkan Tanggal Dibatalkan; dan menu lainnya memfilter berdasarkan Tanggal Pesanan Dibuat.",
+    ),
+    (
+        "Filter & Tanggal",
+        "Bagaimana cara memilih rentang tanggal di kalender?",
+        "Klik tombol Filter > tab Tanggal, lalu klik tanggal pertama sebagai awal rentang dan klik tanggal kedua sebagai akhir rentang. Setelah klik kedua, menu filter otomatis tertutup agar fokus langsung kembali ke workspace.",
+    ),
+    (
+        "Label & Catatan",
+        "Kapan tombol edit label/catatan di bawah username pembeli muncul?",
+        "Ikon edit kecil hanya muncul pada orderan yang data penerimanya masih disensor atau hanya berupa inisial, sehingga tidak mengganggu orderan yang data penerimanya sudah lengkap.",
+    ),
+    (
+        "Label & Catatan",
+        "Apa fungsi pilihan Order from Shopee, Spam, dan Custom?",
+        "Opsi Order from Shopee menandai orderan asli Shopee (bukan Scalev), Spam menandai orderan fiktif/spam, dan Custom membuka kolom teks bebas. Semua orderan berlabel Order from Shopee atau Spam otomatis muncul di menu From Shopee dan Spam pada bagian LAINNYA di sidebar kiri.",
+    ),
+    (
+        "Status & Shortcut",
+        "Apa bedanya kategori Berjalan, Selesai, dan Lainnya?",
+        "Berjalan berisi paket yang masih dalam proses pengiriman (termasuk RTS yang belum kembali ke penjual). Selesai berisi pesanan Dana Cair, RTS selesai/kembali, dan Canceled (Pembeli maupun Sistem). Lainnya berisi Kendala Lacak, Duplikat, serta label From Shopee dan Spam.",
+    ),
+    (
+        "Status & Shortcut",
+        "Shortcut & navigasi cepat apa saja yang tersedia?",
+        "Klik teks pada baris tabel untuk membuka detail resi di sidebar kanan, klik ikon salin untuk menyalin nomor resi/pesanan/kontak ke clipboard, klik badge Duplikat untuk melihat grup penerima yang sama, atau klik kanan baris untuk arsip, hapus, maupun lacak ulang.",
+    ),
+]
+
+
+class FaqDialog(QDialog):
+    """Minimalist searchable Panduan & FAQ dialog matching ResiTrack's design system."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Panduan & FAQ — ResiTrack")
+        if ICON_PATH.exists():
+            self.setWindowIcon(QIcon(str(ICON_PATH)))
+        self.resize(620, 560)
+        self.setMinimumSize(500, 420)
+        is_dark = _parent_is_dark(parent)
+        apply_windows_titlebar_theme(self, is_dark)
+        t = get_tokens(is_dark)
+        self._tokens = t
+        self._is_dark = is_dark
+        self._active_cat = "Semua"
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 18, 20, 16)
+        lay.setSpacing(12)
+
+        title = QLabel("Panduan & FAQ")
+        title.setStyleSheet(f"font-size: 16px; font-weight: 700; color: {t['text_primary']};")
+        lay.addWidget(title)
+
+        sub = QLabel("Ringkasan fitur, sinkronisasi Shopee/Scalev, filter kontekstual, dan label orderan.")
+        sub.setWordWrap(True)
+        sub.setStyleSheet(f"font-size: 12px; color: {t['text_muted']};")
+        lay.addWidget(sub)
+
+        self.search_input = QLineEdit()
+        self.search_input.setMinimumHeight(34)
+        self.search_input.setClearButtonEnabled(True)
+        self.search_input.setPlaceholderText("Cari topik (misal: dana cair, spam, scalev, kalender)...")
+        self.search_input.textChanged.connect(self._refresh_items)
+        lay.addWidget(self.search_input)
+
+        cat_row = QHBoxLayout()
+        cat_row.setSpacing(6)
+        self._cat_btns: dict[str, QPushButton] = {}
+        for cat in ("Semua", "Sinkronisasi", "Filter & Tanggal", "Label & Catatan", "Status & Shortcut"):
+            b = QPushButton(cat)
+            b.setCheckable(True)
+            b.setChecked(cat == "Semua")
+            b.setFixedHeight(27)
+            b.clicked.connect(lambda _chk=False, c=cat: self._set_cat(c))
+            cat_row.addWidget(b)
+            self._cat_btns[cat] = b
+        cat_row.addStretch(1)
+        lay.addLayout(cat_row)
+
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.NoFrame)
+        self._container = QWidget()
+        self._cards_lay = QVBoxLayout(self._container)
+        self._cards_lay.setContentsMargins(0, 2, 4, 2)
+        self._cards_lay.setSpacing(8)
+        self._scroll.setWidget(self._container)
+        lay.addWidget(self._scroll, 1)
+
+        self._card_widgets: list[tuple[str, str, str, QFrame]] = []
+        for cat, q_txt, a_txt in FAQ_ITEMS:
+            card = QFrame()
+            card.setStyleSheet(
+                f"QFrame {{ background: {t['bg_surface']}; border: 1px solid {t['border_hairline']}; "
+                f"border-radius: 9px; }}"
+            )
+            c_lay = QVBoxLayout(card)
+            c_lay.setContentsMargins(14, 11, 14, 11)
+            c_lay.setSpacing(5)
+
+            badge = QLabel(cat.upper())
+            badge.setStyleSheet(
+                f"font-size: 9.5px; font-weight: 700; letter-spacing: 0.4px; "
+                f"color: {t['accent']}; border: none; background: transparent;"
+            )
+            c_lay.addWidget(badge)
+
+            ql = QLabel(q_txt)
+            ql.setWordWrap(True)
+            ql.setStyleSheet(f"font-size: 12.5px; font-weight: 600; color: {t['text_primary']}; border: none; background: transparent;")
+            c_lay.addWidget(ql)
+
+            al = QLabel(a_txt)
+            al.setWordWrap(True)
+            al.setStyleSheet(f"font-size: 11.5px; line-height: 1.4; color: {t['text_secondary']}; border: none; background: transparent;")
+            c_lay.addWidget(al)
+
+            self._cards_lay.addWidget(card)
+            self._card_widgets.append((cat, q_txt.lower(), a_txt.lower(), card))
+
+        self._empty_lbl = QLabel("Tidak ada topik FAQ yang cocok dengan pencarian.")
+        self._empty_lbl.setAlignment(Qt.AlignCenter)
+        self._empty_lbl.setStyleSheet(f"font-size: 12px; color: {t['text_muted']}; padding: 24px;")
+        self._empty_lbl.hide()
+        self._cards_lay.addWidget(self._empty_lbl)
+        self._cards_lay.addStretch(1)
+
+        foot = QHBoxLayout()
+        foot.addStretch(1)
+        self.close_btn = QPushButton("Tutup")
+        self.close_btn.setObjectName("PrimaryBtn")
+        self.close_btn.clicked.connect(self.accept)
+        foot.addWidget(self.close_btn)
+        lay.addLayout(foot)
+
+        self._style_cat_pills()
+        apply_ui_cursors(self)
+
+    def _style_cat_pills(self) -> None:
+        t = self._tokens
+        for cat, b in self._cat_btns.items():
+            active = cat == self._active_cat
+            if active:
+                b.setStyleSheet(
+                    f"QPushButton {{ background: {t['accent_soft']}; color: {t['accent']}; "
+                    f"border: 1px solid {t['accent']}; border-radius: 13px; padding: 0 11px; "
+                    f"font-size: 11px; font-weight: 600; }}"
+                )
+            else:
+                b.setStyleSheet(
+                    f"QPushButton {{ background: {t['bg_surface']}; color: {t['text_secondary']}; "
+                    f"border: 1px solid {t['border_control']}; border-radius: 13px; padding: 0 11px; "
+                    f"font-size: 11px; font-weight: 500; }}"
+                    f"QPushButton:hover {{ color: {t['text_primary']}; border-color: {t['border_hover']}; }}"
+                )
+
+    def _set_cat(self, cat: str) -> None:
+        self._active_cat = cat
+        for c, b in self._cat_btns.items():
+            b.setChecked(c == cat)
+        self._style_cat_pills()
+        self._refresh_items()
+
+    def _refresh_items(self) -> None:
+        q = self.search_input.text().strip().lower()
+        visible_cnt = 0
+        for cat, q_low, a_low, card in self._card_widgets:
+            ok_cat = self._active_cat == "Semua" or cat == self._active_cat
+            ok_txt = (not q) or (q in q_low) or (q in a_low) or (q in cat.lower())
+            show = ok_cat and ok_txt
+            card.setVisible(show)
+            if show:
+                visible_cnt += 1
+        self._empty_lbl.setVisible(visible_cnt == 0)
