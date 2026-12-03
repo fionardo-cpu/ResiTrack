@@ -1364,6 +1364,8 @@ class FilterPopover(QFrame):
         self._sync_tab_badges()
         self.adjustSize()
         self.filters_changed.emit()
+        if self.isVisible():
+            self.hide()
 
     def _on_custom_date_changed(self, *_args) -> None:
         if self._syncing_dates:

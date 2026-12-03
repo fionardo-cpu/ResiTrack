@@ -308,6 +308,42 @@ class ShopeeClient:
             win_from = win_to + 1
         return out
 
+    def refresh_order_statuses(
+        self, order_sns: list[str], release_map: dict[str, str] | None = None
+    ) -> list[dict]:
+        """Fetch latest order_status/cancel/release metadata for existing order_sns."""
+        clean_sns = [str(s or "").strip().upper() for s in order_sns if str(s or "").strip()]
+        if not clean_sns or not self.authorised():
+            return []
+        orders = self.order_details(clean_sns)
+        rel = release_map or {}
+        updates: list[dict] = []
+        for o in orders:
+            sn = str(o.get("order_sn") or "").strip().upper()
+            if not sn:
+                continue
+            try:
+                u_ts = int(o.get("update_time") or 0)
+            except (TypeError, ValueError):
+                u_ts = 0
+            upd_str = datetime.fromtimestamp(u_ts).strftime("%Y-%m-%d %H:%M") if u_ts > 0 else ""
+            ord_st = o.get("order_status", "") or ""
+            official_rt = rel.get(sn, "")
+            esc_time = official_rt or (upd_str if ord_st == "COMPLETED" else "")
+            st_time = esc_time or (
+                upd_str if ord_st in ("COMPLETED", "CANCELLED", "IN_CANCEL", "TO_RETURN") else ""
+            )
+            updates.append({
+                "order_sn": sn,
+                "order_status": ord_st,
+                "cancel_by": o.get("cancel_by", "") or "",
+                "cancel_reason": o.get("buyer_cancel_reason") or o.get("cancel_reason") or "",
+                "escrow_release_time": esc_time,
+                "escrow_official": bool(official_rt),
+                "status_time": st_time,
+            })
+        return updates
+
     def tracking_number(self, order_sn: str, package_number: str = "") -> str:
         p = {"order_sn": order_sn}
         if package_number:

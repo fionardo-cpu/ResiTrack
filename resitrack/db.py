@@ -283,6 +283,14 @@ class DB:
             elif cur_st == ST_TRANSIT and new_st == ST_OUT:
                 self.conn.execute("UPDATE shipments SET status=? WHERE id=?", (ST_OUT, hr["id"]))
 
+        # Promote non-RTS / non-canceled orders that already have an official escrow_release_time to Selesai
+        self.conn.execute(
+            "UPDATE shipments SET order_status='COMPLETED', status=? "
+            "WHERE TRIM(COALESCE(escrow_release_time,''))!='' "
+            "AND status IN (?, ?, ?, ?)",
+            (ST_COMPLETED, ST_PENDING, ST_TRANSIT, ST_OUT, ST_DELIVERED),
+        )
+
         self.conn.commit()
         self._deduplicate_existing()
         if self._enrich_masked_by_identity_unlocked()["updated"] > 0:
@@ -966,10 +974,12 @@ class DB:
         return stats
 
     def update_escrow_release_times(self, release_map: dict[str, str]) -> int:
-        """Backfill escrow_release_time (and blank status_time) by normalized order_sn."""
+        """Backfill escrow_release_time, status_time, and promote non-RTS/non-canceled orders to COMPLETED."""
         if not release_map:
             return 0
         updated = 0
+        from .models import ST_OUT
+        promotable = {ST_PENDING, ST_TRANSIT, ST_OUT, ST_DELIVERED}
         with self._lock:
             for sn, rel_time in release_map.items():
                 sn_norm = _norm_order_sn(sn)
@@ -977,17 +987,22 @@ class DB:
                 if not sn_norm or not rt:
                     continue
                 rows = self.conn.execute(
-                    "SELECT id, escrow_release_time, status_time FROM shipments WHERE UPPER(TRIM(order_sn))=?",
+                    "SELECT id, status, order_status, escrow_release_time, status_time FROM shipments WHERE UPPER(TRIM(order_sn))=?",
                     (sn_norm,),
                 ).fetchall()
                 for row in rows:
                     ex_esc = (row["escrow_release_time"] or "").strip()
                     ex_st = (row["status_time"] or "").strip()
+                    cur_status = (row["status"] or "").strip()
+                    cur_ord_st = (row["order_status"] or "").strip()
                     ch: dict[str, str] = {}
-                    if not ex_esc or (len(rt) > len(ex_esc) and rt.startswith(ex_esc)):
+                    if rt != ex_esc:
                         ch["escrow_release_time"] = rt
-                    if not ex_st:
+                    if not ex_st or (ex_st == ex_esc and rt != ex_st):
                         ch["status_time"] = rt
+                    if cur_status in promotable and not any(tok in cur_ord_st.upper() for tok in ("CANCEL", "BATAL", "RETURN")):
+                        ch["order_status"] = "COMPLETED"
+                        ch["status"] = ST_COMPLETED
                     if ch:
                         sets = ",".join(f"{k}=?" for k in ch)
                         self.conn.execute(
@@ -998,6 +1013,82 @@ class DB:
             if updated > 0:
                 self.conn.commit()
         return updated
+
+    def active_order_sns(self) -> list[str]:
+        """Return unique non-empty order_sns for active (non-archived, Berjalan) shipments."""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM shipments WHERE archived=0 AND TRIM(COALESCE(order_sn,''))!=''"
+            ).fetchall()
+        seen: set[str] = set()
+        out: list[str] = []
+        for r in rows:
+            d = dict(r)
+            if row_lifecycle(d) == CAT_ACTIVE:
+                sn = _norm_order_sn(d.get("order_sn") or "")
+                if sn and sn not in seen:
+                    seen.add(sn)
+                    out.append(sn)
+        return out
+
+    def apply_shopee_order_updates(self, updates: list[dict]) -> tuple[int, list[str]]:
+        """Apply refreshed Shopee order_detail status/cancel/escrow updates by order_sn."""
+        if not updates:
+            return 0, []
+        updated = 0
+        upd_resis: list[str] = []
+        with self._lock:
+            for u in updates:
+                sn = _norm_order_sn(u.get("order_sn") or "")
+                if not sn:
+                    continue
+                rows = self.conn.execute(
+                    "SELECT * FROM shipments WHERE UPPER(TRIM(order_sn))=?", (sn,)
+                ).fetchall()
+                for row in rows:
+                    ch: dict[str, Any] = {}
+                    for f in ("cancel_by", "cancel_reason"):
+                        val = (u.get(f) or "").strip()
+                        if val and not (row[f] or "").strip():
+                            ch[f] = val
+                    in_esc = (u.get("escrow_release_time") or "").strip()
+                    ex_esc = (row["escrow_release_time"] or "").strip()
+                    if in_esc and (not ex_esc or bool(u.get("escrow_official"))):
+                        if in_esc != ex_esc:
+                            ch["escrow_release_time"] = in_esc
+                    in_st_time = (u.get("status_time") or "").strip()
+                    ex_st_time = (row["status_time"] or "").strip()
+                    if in_st_time and not ex_st_time:
+                        ch["status_time"] = in_st_time
+
+                    in_ord_st = (u.get("order_status") or "").strip()
+                    ex_ord_st = (row["order_status"] or "").strip()
+                    if in_ord_st and in_ord_st != ex_ord_st and _order_status_rank(in_ord_st) >= _order_status_rank(ex_ord_st):
+                        ch["order_status"] = in_ord_st
+
+                    eff_ord_st = ch.get("order_status", ex_ord_st)
+                    if "order_status" in ch or "cancel_by" in ch or "cancel_reason" in ch:
+                        evs = json.loads(row["events_json"] or "[]")
+                        trk_hint = "" if (evs or "cancel_by" in ch or "cancel_reason" in ch) else (row["status"] or "")
+                        new_st = resolve_overall_status(
+                            eff_ord_st,
+                            trk_hint,
+                            evs,
+                            ch.get("cancel_by", row["cancel_by"] or ""),
+                            ch.get("cancel_reason", row["cancel_reason"] or ""),
+                        )
+                        if str(row["resi"] or "").startswith("ORDER-") and new_st == ST_TRANSIT and "batal" in eff_ord_st.lower():
+                            new_st = ST_CANCELED_SYSTEM
+                        if new_st != (row["status"] or ""):
+                            ch["status"] = new_st
+                    if ch:
+                        sets = ",".join(f"{k}=?" for k in ch)
+                        self.conn.execute(f"UPDATE shipments SET {sets} WHERE id=?", (*ch.values(), row["id"]))
+                        updated += 1
+                        upd_resis.append(str(row["resi"] or ""))
+            if updated > 0:
+                self.conn.commit()
+        return updated, upd_resis
 
     def has_completed_missing_escrow_time(self) -> bool:
         """Return True when any COMPLETED / Selesai order with an order_sn still lacks escrow_release_time."""

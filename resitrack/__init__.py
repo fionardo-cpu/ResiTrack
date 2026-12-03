@@ -1,2 +1,2 @@
 """ResiTrack - Shopee order shipment tracker (SPX, JNE, POS, Anteraja)."""
-__version__ = "1.3.1"
+__version__ = "1.3.2"

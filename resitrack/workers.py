@@ -169,16 +169,29 @@ class ShopeeSyncWorker(QRunnable):
                 elif res == "updated":
                     upd += 1
                     changed_resis.append(r["resi"])
+            rel_map: dict[str, str] = {}
             if not self.cancelled and hasattr(self.client, "escrow_release_map"):
                 try:
                     needs_backfill = (
                         hasattr(self.db, "has_completed_missing_escrow_time")
                         and self.db.has_completed_missing_escrow_time()
                     )
-                    esc_days = 60 if needs_backfill else min(max(int(self.days or 1), 3), 15)
-                    rel_map = self.client.escrow_release_map(days=esc_days)
+                    esc_days = 60 if needs_backfill else max(int(self.days or 1), 15)
+                    rel_map = self.client.escrow_release_map(days=esc_days) or {}
                     if rel_map and hasattr(self.db, "update_escrow_release_times"):
                         upd += int(self.db.update_escrow_release_times(rel_map) or 0)
+                except Exception:
+                    pass
+            if not self.cancelled and hasattr(self.client, "refresh_order_statuses") and hasattr(self.db, "active_order_sns"):
+                try:
+                    synced_sns = {str(r.get("order_sn") or "").strip().upper() for r in records if r.get("order_sn")}
+                    missing_active = [sn for sn in self.db.active_order_sns() if sn not in synced_sns]
+                    if missing_active:
+                        st_updates = self.client.refresh_order_statuses(missing_active, release_map=rel_map)
+                        if st_updates and hasattr(self.db, "apply_shopee_order_updates"):
+                            u_cnt, u_resis = self.db.apply_shopee_order_updates(st_updates)
+                            upd += int(u_cnt or 0)
+                            changed_resis.extend(u_resis)
                 except Exception:
                     pass
             self._safe_emit(self.signals.sync_completed, new, upd, changed_resis)

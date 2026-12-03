@@ -4070,6 +4070,195 @@ def test_escrow_release_contextual_date_filter_dual_calendar_ui_fit_and_note_edi
             mw_mod.load_settings, mw_mod.save_settings = old_load, old_save
 
 
+def test_escrow_promotion_active_order_sync_and_calendar_autoclose():
+    import tempfile
+    from PySide6.QtCore import QDate
+    from PySide6.QtWidgets import QApplication
+    from resitrack.models import ST_CANCELED_BUYER
+    from resitrack.db import DB
+    from resitrack.shopee_api import ShopeeClient
+    from resitrack.workers import ShopeeSyncWorker
+    from resitrack.main_window import FilterPopover
+
+    app = QApplication.instance() or QApplication([])
+
+    with tempfile.TemporaryDirectory() as td:
+        db_path = os.path.join(td, "test_sync.db")
+        db = DB(db_path)
+        try:
+            def _fetch(resi):
+                return db.conn.execute(
+                    "SELECT status, order_status, escrow_release_time FROM shipments WHERE resi=?",
+                    (resi,),
+                ).fetchone()
+
+            # 1. update_escrow_release_times promotes non-RTS/non-canceled active rows
+            db.upsert({
+                "resi": "SPX1",
+                "order_sn": "ORD-DELIV",
+                "courier": "SPX",
+                "status": ST_DELIVERED,
+                "order_status": "TO_CONFIRM_RECEIVE",
+                "last_update_source": "Shopee Open API",
+            })
+            db.upsert({
+                "resi": "SPX2",
+                "order_sn": "ORD-RTS",
+                "courier": "SPX",
+                "status": ST_RTS_BALSIS,
+                "order_status": "",
+                "last_update_source": "Shopee Open API",
+            })
+            db.upsert({
+                "resi": "SPX3",
+                "order_sn": "ORD-CANCEL",
+                "courier": "SPX",
+                "status": ST_CANCELED_BUYER,
+                "order_status": "CANCELLED",
+                "last_update_source": "Shopee Open API",
+            })
+            db.update_escrow_release_times({
+                "ORD-DELIV": "2026-11-29 14:00",
+                "ORD-RTS": "2026-11-29 15:00",
+                "ORD-CANCEL": "2026-11-29 16:00",
+            })
+            r_deliv = _fetch("SPX1")
+            r_rts = _fetch("SPX2")
+            r_can = _fetch("SPX3")
+            assert r_deliv[0] == ST_COMPLETED
+            assert r_deliv[1] == "COMPLETED"
+            assert r_deliv[2] == "2026-11-29 14:00"
+            assert r_rts[0] == ST_RTS_BALSIS
+            assert r_can[0] == ST_CANCELED_BUYER
+
+            # 2. active_order_sns & refresh_order_statuses + apply_shopee_order_updates
+            db.upsert({
+                "resi": "SPX4",
+                "order_sn": "ORD-TRANSIT",
+                "courier": "SPX",
+                "status": ST_TRANSIT,
+                "order_status": "SHIPPED",
+                "last_update_source": "Shopee Open API",
+            })
+            db.upsert({
+                "resi": "SPX5",
+                "order_sn": "ORD-ARCHIVED",
+                "courier": "SPX",
+                "status": ST_TRANSIT,
+                "order_status": "SHIPPED",
+                "last_update_source": "Shopee Open API",
+            })
+            db.conn.execute("UPDATE shipments SET archived=1 WHERE order_sn='ORD-ARCHIVED'")
+            db.conn.commit()
+            assert set(db.active_order_sns()) == {"ORD-RTS", "ORD-TRANSIT"}
+
+            db.upsert({
+                "resi": "SPX6",
+                "order_sn": "ORD-STALE",
+                "courier": "SPX",
+                "status": ST_DELIVERED,
+                "order_status": "TO_CONFIRM_RECEIVE",
+                "last_update_source": "Shopee Open API",
+            })
+
+            shopee_cfg = {
+                "shopee_partner_id": "123",
+                "shopee_partner_key": "partner_key",
+                "shopee_access_token": "access_token",
+                "shopee_refresh_token": "refresh_token",
+                "shopee_shop_id": "456",
+            }
+            client = ShopeeClient(dict(shopee_cfg))
+            orig_details = ShopeeClient.order_details
+
+            def fake_details(self, order_sns, *args, **kwargs):
+                res = []
+                for sn in order_sns:
+                    if sn == "ORD-TRANSIT":
+                        res.append({
+                            "order_sn": "ORD-TRANSIT",
+                            "order_status": "CANCELLED",
+                            "cancel_by": "buyer",
+                            "cancel_reason": "Changed mind",
+                            "update_time": 1796000000,
+                        })
+                    elif sn == "ORD-STALE":
+                        res.append({
+                            "order_sn": "ORD-STALE",
+                            "order_status": "COMPLETED",
+                            "update_time": 1796000100,
+                        })
+                    elif sn == "ORD-OLDER":
+                        res.append({
+                            "order_sn": "ORD-OLDER",
+                            "order_status": "COMPLETED",
+                            "update_time": 1796000200,
+                        })
+                return res
+
+            ShopeeClient.order_details = fake_details
+            try:
+                updates = client.refresh_order_statuses(
+                    ["ORD-TRANSIT", "ORD-STALE"],
+                    release_map={"ORD-STALE": "2026-11-30 10:00"},
+                )
+                cnt, _ = db.apply_shopee_order_updates(updates)
+                assert cnt == 2
+                assert _fetch("SPX4")[0] == ST_CANCELED_BUYER
+                assert _fetch("SPX4")[1] == "CANCELLED"
+                assert _fetch("SPX6")[0] == ST_COMPLETED
+                assert _fetch("SPX6")[1] == "COMPLETED"
+                assert _fetch("SPX6")[2] == "2026-11-30 10:00"
+
+                # 3. ShopeeSyncWorker refreshes active_order_sns missing from recent sync()
+                db.upsert({
+                    "resi": "SPX7",
+                    "order_sn": "ORD-OLDER",
+                    "courier": "SPX",
+                    "status": ST_DELIVERED,
+                    "order_status": "TO_CONFIRM_RECEIVE",
+                    "last_update_source": "Shopee Open API",
+                })
+                orig_sync = ShopeeClient.sync
+                orig_escrow = ShopeeClient.escrow_release_map
+                ShopeeClient.sync = lambda self, *a, **kw: []
+                ShopeeClient.escrow_release_map = lambda self, *a, **kw: {"ORD-OLDER": "2026-11-30 12:00"}
+                try:
+                    worker = ShopeeSyncWorker(
+                        db,
+                        client,
+                        days=2,
+                    )
+                    worker.run()
+                    r_older = _fetch("SPX7")
+                    assert r_older[0] == ST_COMPLETED
+                    assert r_older[1] == "COMPLETED"
+                    assert r_older[2] == "2026-11-30 12:00"
+                finally:
+                    ShopeeClient.sync = orig_sync
+                    ShopeeClient.escrow_release_map = orig_escrow
+            finally:
+                ShopeeClient.order_details = orig_details
+        finally:
+            db.close()
+
+    # 4. FilterPopover auto-closes after 2nd date click
+    from datetime import date
+    pop = FilterPopover()
+    try:
+        pop.show()
+        app.processEvents()
+        assert pop.isVisible()
+        pop._cal_picker.click_date(date(2026, 11, 29))
+        app.processEvents()
+        assert pop.isVisible()
+        pop._cal_picker.click_date(date(2026, 11, 30))
+        app.processEvents()
+        assert not pop.isVisible()
+    finally:
+        pop.close()
+
+
 if __name__ == "__main__":
     import gc
     from PySide6.QtWidgets import QApplication
