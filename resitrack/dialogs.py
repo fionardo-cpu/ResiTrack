@@ -825,3 +825,146 @@ class TextPromptDialog(QDialog):
         dlg = cls(parent, title=title, label=label, text=text, placeholder=placeholder)
         ok = dlg.exec() == QDialog.Accepted
         return dlg.input.text(), ok
+
+
+NOTE_PRESETS = ("Order from Shopee", "Spam")
+
+
+class CustomerNoteDialog(QDialog):
+    """Minimalist tag/label selector for unidentified customer orders (presets + conditional custom text)."""
+
+    def __init__(self, parent=None, buyer_label: str = "", current_note: str = ""):
+        super().__init__(parent)
+        self.setWindowTitle("Label Orderan")
+        if ICON_PATH.exists():
+            self.setWindowIcon(QIcon(str(ICON_PATH)))
+        self.setMinimumWidth(380)
+        is_dark = _parent_is_dark(parent)
+        apply_windows_titlebar_theme(self, is_dark)
+        t = get_tokens(is_dark)
+
+        self._cleared = False
+        cur = (current_note or "").strip()
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(12)
+
+        hdr = QLabel(f"Pilih label untuk {buyer_label}" if buyer_label else "Pilih label orderan")
+        hdr.setWordWrap(True)
+        hdr.setStyleSheet(f"font-size: 13px; font-weight: 600; color: {t['text_primary']};")
+        lay.addWidget(hdr)
+
+        sub = QLabel("Tandai sumber atau kategori orderan agar mudah diidentifikasi.")
+        sub.setWordWrap(True)
+        sub.setStyleSheet(f"font-size: 11px; color: {t['text_muted']};")
+        lay.addWidget(sub)
+
+        self._opt_defs = [
+            ("Order from Shopee", "Orderan asli dari Shopee (bukan Scalev)", "#F97316"),
+            ("Spam", "Orderan terindikasi spam / fiktif", "#EF4444"),
+            ("Custom", "Tulis label atau catatan singkat sendiri", "#6366F1"),
+        ]
+        self._opt_buttons: dict[str, QPushButton] = {}
+
+        opt_wrap = QVBoxLayout()
+        opt_wrap.setSpacing(7)
+        for key, desc, dot_col in self._opt_defs:
+            btn = QPushButton(f"  ●   {key}  —  {desc}")
+            btn.setCheckable(True)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setMinimumHeight(38)
+            btn.setProperty("dot_color", dot_col)
+            btn.clicked.connect(lambda _chk=False, k=key: self._select_option(k))
+            opt_wrap.addWidget(btn)
+            self._opt_buttons[key] = btn
+        lay.addLayout(opt_wrap)
+
+        self.custom_input = QLineEdit()
+        self.custom_input.setMinimumHeight(36)
+        self.custom_input.setClearButtonEnabled(True)
+        self.custom_input.setMaxLength(80)
+        self.custom_input.setPlaceholderText("Tulis label custom (maks. 80 karakter)...")
+        lay.addWidget(self.custom_input)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        self.clear_btn = QPushButton("Hapus Label")
+        self.clear_btn.setObjectName("SecondaryBtn")
+        self.clear_btn.setVisible(bool(cur))
+        self.clear_btn.clicked.connect(self._on_clear_label)
+        btn_row.addWidget(self.clear_btn)
+        btn_row.addStretch(1)
+
+        self.cancel_btn = QPushButton("Batal")
+        self.cancel_btn.setObjectName("SecondaryBtn")
+        self.cancel_btn.clicked.connect(self.reject)
+        btn_row.addWidget(self.cancel_btn)
+
+        self.save_btn = QPushButton("Simpan")
+        self.save_btn.setObjectName("PrimaryBtn")
+        self.save_btn.setDefault(True)
+        self.save_btn.clicked.connect(self.accept)
+        btn_row.addWidget(self.save_btn)
+        lay.addLayout(btn_row)
+
+        if cur in NOTE_PRESETS:
+            initial_key = cur
+        elif cur:
+            initial_key = "Custom"
+            self.custom_input.setText(cur)
+        else:
+            initial_key = "Order from Shopee"
+
+        self._select_option(initial_key, focus_input=bool(cur and initial_key == "Custom"))
+        apply_ui_cursors(self)
+
+    def _apply_option_styles(self) -> None:
+        is_dark = _parent_is_dark(self.parent())
+        t = get_tokens(is_dark)
+        for key, btn in self._opt_buttons.items():
+            active = btn.isChecked()
+            dot_col = btn.property("dot_color") or t["accent"]
+            if active:
+                bg = "#1E222A" if is_dark else "#F8FAFC"
+                border = dot_col
+                fg = t["text_primary"]
+            else:
+                bg = t["bg_surface"]
+                border = t["border_control"]
+                fg = t["text_secondary"]
+            btn.setStyleSheet(
+                f"QPushButton {{ text-align: left; padding: 0 12px; border-radius: 8px; "
+                f"background: {bg}; border: 1.5px solid {border}; color: {fg}; font-size: 12px; "
+                f"font-weight: {'600' if active else '500'}; }}"
+                f"QPushButton:hover {{ border-color: {dot_col}; color: {t['text_primary']}; }}"
+            )
+
+    def _select_option(self, key: str, focus_input: bool = True) -> None:
+        self._selected_key = key
+        for k, btn in self._opt_buttons.items():
+            btn.setChecked(k == key)
+        is_custom = key == "Custom"
+        self.custom_input.setVisible(is_custom)
+        self._apply_option_styles()
+        if is_custom and focus_input:
+            self.custom_input.setFocus()
+            self.custom_input.selectAll()
+        self.adjustSize()
+
+    def _on_clear_label(self) -> None:
+        self._cleared = True
+        self.accept()
+
+    def selected_note(self) -> str:
+        if self._cleared:
+            return ""
+        if self._selected_key in NOTE_PRESETS:
+            return self._selected_key
+        return self.custom_input.text().strip()
+
+    @classmethod
+    def get_note(cls, parent, buyer_label: str = "", current_note: str = "") -> tuple[str, bool]:
+        dlg = cls(parent, buyer_label=buyer_label, current_note=current_note)
+        ok = dlg.exec() == QDialog.Accepted
+        return dlg.selected_note(), ok

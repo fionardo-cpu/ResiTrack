@@ -69,7 +69,7 @@ from . import __version__, importer
 from .config import assets_dir, load_settings, save_settings
 from .db import DB
 from .calendar_picker import DualCalendarRangeWidget
-from .dialogs import AddDialog, SettingsDialog, ShopeeSyncDialog, TextPromptDialog
+from .dialogs import AddDialog, CustomerNoteDialog, SettingsDialog, ShopeeSyncDialog, TextPromptDialog
 from .icons import svg_icon, svg_pixmap
 from .inspector import InspectorPanel
 from .models import (
@@ -232,6 +232,40 @@ class BuyerCellDelegate(_BaseRowDelegate):
         return note, False, True
 
     @staticmethod
+    def note_tag_style(note_text: str, is_dark: bool) -> tuple[str, str, str, str]:
+        """Return (bg_hex, border_hex, text_hex, dot_hex) for buyer label tag."""
+        key = (note_text or "").strip().lower()
+        if key == "order from shopee":
+            if is_dark:
+                return "#381E17", "#7C2D12", "#FB923C", "#F97316"
+            return "#FFF7ED", "#FDBA74", "#C2410C", "#EA580C"
+        if key == "spam":
+            if is_dark:
+                return "#33181C", "#7F1D1D", "#FCA5A5", "#EF4444"
+            return "#FEF2F2", "#FCA5A5", "#B91C1C", "#DC2626"
+        if is_dark:
+            return "#1E2235", "#3730A3", "#C7D2FE", "#818CF8"
+        return "#EEF2FF", "#C7D2FE", "#3730A3", "#6366F1"
+
+    @staticmethod
+    def note_tag_rect(cell_rect: QRect, sub_txt: str, font: QFont) -> QRect:
+        """Return bounding rect for the minimalist tag pill under buyer username."""
+        if not sub_txt:
+            return QRect()
+        r = cell_rect.adjusted(16, 10, -10, -10)
+        max_tag_w = max(0, r.width() - 22)
+        if max_tag_w < 26:
+            return QRect()
+        f_tag = QFont(font)
+        f_tag.setPointSizeF(7.8)
+        f_tag.setBold(True)
+        fm = QFontMetrics(f_tag)
+        pad_overhead = 22  # left_pad(7) + dot(5) + gap(5) + right_pad(5)
+        elided = fm.elidedText(sub_txt, Qt.ElideRight, max(0, max_tag_w - pad_overhead))
+        tw = min(max_tag_w, fm.horizontalAdvance(elided) + pad_overhead)
+        return QRect(r.left(), r.top() + 21, tw, 18)
+
+    @staticmethod
     def note_edit_rect(cell_rect: QRect, row_dict: dict, font: QFont) -> QRect:
         """Return clickable hit rect for the small edit-note icon under buyer username."""
         sub_txt, _is_full, show_edit = BuyerCellDelegate.display_sub_info(row_dict)
@@ -241,13 +275,10 @@ class BuyerCellDelegate(_BaseRowDelegate):
         y = r.top() + 22
         if not sub_txt:
             return QRect(r.left(), y, 18, 16)
-        f_sub = QFont(font)
-        f_sub.setPointSizeF(8.5)
-        fm = QFontMetrics(f_sub)
-        max_txt_w = max(0, r.width() - 20)
-        elided = fm.elidedText(sub_txt, Qt.ElideRight, max_txt_w)
-        tw = min(max_txt_w, fm.horizontalAdvance(elided))
-        return QRect(r.left() + tw + 4, y, 18, 16)
+        tag_rect = BuyerCellDelegate.note_tag_rect(cell_rect, sub_txt, font)
+        if tag_rect.isEmpty():
+            return QRect(r.left(), y, 18, 16)
+        return QRect(tag_rect.right() + 5, y, 18, 16)
 
     @staticmethod
     def detail_hit_rects(cell_rect: QRect, row_dict, base_font: QFont) -> list[QRect]:
@@ -263,13 +294,17 @@ class BuyerCellDelegate(_BaseRowDelegate):
 
         sub_txt, is_full, show_edit = BuyerCellDelegate.display_sub_info(row_dict)
         if sub_txt:
-            f_sub = QFont(base_font)
-            f_sub.setPointSizeF(8.5)
-            fm2 = QFontMetrics(f_sub)
-            max_w = max(0, r.width() - 20) if show_edit else r.width()
-            w2 = min(max_w, fm2.horizontalAdvance(fm2.elidedText(sub_txt, Qt.ElideRight, max_w)))
-            if w2 > 0:
-                rects.append(QRect(r.left(), r.top() + 21, w2, 18))
+            if show_edit:
+                tag_rect = BuyerCellDelegate.note_tag_rect(cell_rect, sub_txt, base_font)
+                if not tag_rect.isEmpty():
+                    rects.append(tag_rect)
+            else:
+                f_sub = QFont(base_font)
+                f_sub.setPointSizeF(8.5)
+                fm2 = QFontMetrics(f_sub)
+                w2 = min(r.width(), fm2.horizontalAdvance(fm2.elidedText(sub_txt, Qt.ElideRight, r.width())))
+                if w2 > 0:
+                    rects.append(QRect(r.left(), r.top() + 21, w2, 18))
         return rects
 
     def paint(self, painter: QPainter, option, index):
@@ -291,20 +326,38 @@ class BuyerCellDelegate(_BaseRowDelegate):
         painter.drawText(r.left(), r.top(), r.width(), 20, Qt.AlignLeft | Qt.AlignVCenter,
                          fm1.elidedText(buyer, Qt.ElideRight, r.width()))
 
-        f_sub = QFont(option.font)
-        f_sub.setPointSizeF(8.5)
-        painter.setFont(f_sub)
-        fm2 = QFontMetrics(f_sub)
         if is_full:
+            f_sub = QFont(option.font)
+            f_sub.setPointSizeF(8.5)
+            painter.setFont(f_sub)
+            fm2 = QFontMetrics(f_sub)
             painter.setPen(QColor(t["text_muted"]))
             painter.drawText(r.left(), r.top() + 21, r.width(), 18, Qt.AlignLeft | Qt.AlignVCenter,
                              fm2.elidedText(sub_txt, Qt.ElideRight, r.width()))
         elif show_edit:
             if sub_txt:
-                max_txt_w = max(0, r.width() - 20)
-                elided = fm2.elidedText(sub_txt, Qt.ElideRight, max_txt_w)
-                painter.setPen(QColor(t["text_secondary"]))
-                painter.drawText(r.left(), r.top() + 21, max_txt_w, 18, Qt.AlignLeft | Qt.AlignVCenter, elided)
+                tag_rect = self.note_tag_rect(option.rect, sub_txt, option.font)
+                if not tag_rect.isEmpty():
+                    bg_hex, bd_hex, fg_hex, dot_hex = self.note_tag_style(sub_txt, self.is_dark)
+                    painter.setRenderHint(QPainter.Antialiasing, True)
+                    painter.setBrush(QColor(bg_hex))
+                    painter.setPen(QPen(QColor(bd_hex), 1))
+                    painter.drawRoundedRect(tag_rect, 5, 5)
+                    # Subtle colored indicator dot
+                    painter.setBrush(QColor(dot_hex))
+                    painter.setPen(Qt.NoPen)
+                    dot_y = tag_rect.top() + (tag_rect.height() - 5) // 2
+                    painter.drawEllipse(tag_rect.left() + 7, dot_y, 5, 5)
+                    # Tag label text
+                    f_tag = QFont(option.font)
+                    f_tag.setPointSizeF(7.8)
+                    f_tag.setBold(True)
+                    painter.setFont(f_tag)
+                    fm_tag = QFontMetrics(f_tag)
+                    txt_rect = tag_rect.adjusted(17, 0, -5, 0)
+                    elided = fm_tag.elidedText(sub_txt, Qt.ElideRight, max(0, txt_rect.width()))
+                    painter.setPen(QColor(fg_hex))
+                    painter.drawText(txt_rect, Qt.AlignLeft | Qt.AlignVCenter, elided)
             icon_rect = self.note_edit_rect(option.rect, d, option.font)
             if not icon_rect.isEmpty():
                 hovered_note = getattr(self._table, "hovered_note_row", -1) == index.row()
@@ -3871,17 +3924,14 @@ class MainWindow(QMainWindow):
         raw_note = (row["note"] or "").strip()
         cur_note = "" if raw_note.startswith("pkg:") else raw_note
         buyer_lbl = (row["buyer_username"] or "").strip() or resi
-        val, ok = TextPromptDialog.get_text(
-            self,
-            "Catatan Orderan",
-            f"Catatan kecil untuk {buyer_lbl}:",
-            text=cur_note,
-            placeholder="Misal: Orderan asli Shopee (bukan Scalev)",
-        )
+        val, ok = CustomerNoteDialog.get_note(self, buyer_lbl, cur_note)
         if ok:
-            self.db.update_field(resi, "note", val.strip())
+            clean = val.strip()
+            self.db.update_field(resi, "note", clean)
             self.refresh_one(resi)
-            self.statusBar().showMessage("Catatan orderan disimpan.")
+            self.statusBar().showMessage(
+                f"Label orderan disimpan: {clean}" if clean else "Label orderan dihapus."
+            )
 
     def _archive_rows(self, rows: list[dict], archived: bool = True):
         self.db.set_archived([r["resi"] for r in rows], archived)

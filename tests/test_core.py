@@ -3968,10 +3968,10 @@ def test_escrow_release_contextual_date_filter_dual_calendar_ui_fit_and_note_edi
                 assert not mw_mod.BuyerCellDelegate.note_edit_rect(cell_r, row_init, win.table.font()).isEmpty()
 
                 # Custom note saved via _edit_customer_note replaces blank/censored subtitle
-                with mock.patch.object(mw_mod.TextPromptDialog, "get_text", return_value=("Orderan asli Shopee", True)):
+                with mock.patch.object(mw_mod.CustomerNoteDialog, "get_note", return_value=("Order from Shopee", True)):
                     win._edit_customer_note("SPX_BLANK_CUST")
                 row_blank_upd = win.db.get("SPX_BLANK_CUST")
-                assert mw_mod.BuyerCellDelegate.display_sub_info(row_blank_upd) == ("Orderan asli Shopee", False, True)
+                assert mw_mod.BuyerCellDelegate.display_sub_info(row_blank_upd) == ("Order from Shopee", False, True)
 
                 # TextPromptDialog cursors: IBeam on input, PointingHand on clear/Simpan/Batal buttons
                 from PySide6.QtWidgets import QDialogButtonBox, QToolButton
@@ -4257,6 +4257,71 @@ def test_escrow_promotion_active_order_sync_and_calendar_autoclose():
         assert not pop.isVisible()
     finally:
         pop.close()
+
+
+def test_customer_note_tag_dialog_and_badge():
+    from PySide6.QtCore import QRect, Qt
+    from PySide6.QtWidgets import QApplication
+    from resitrack.dialogs import CustomerNoteDialog
+    from resitrack.main_window import BuyerCellDelegate
+
+    app = QApplication.instance() or QApplication([])
+
+    # Default empty -> Order from Shopee selected, custom_input hidden
+    dlg = CustomerNoteDialog(None, buyer_label="buyer_x", current_note="")
+    dlg.show()
+    app.processEvents()
+    try:
+        assert dlg._opt_buttons["Order from Shopee"].isChecked()
+        assert not dlg.custom_input.isVisible()
+        assert not dlg.clear_btn.isVisible()
+        assert dlg.selected_note() == "Order from Shopee"
+        assert dlg.custom_input.cursor().shape() == Qt.IBeamCursor
+        assert dlg.save_btn.cursor().shape() == Qt.PointingHandCursor
+
+        # Switch to Spam -> custom_input stays hidden
+        dlg._opt_buttons["Spam"].click()
+        app.processEvents()
+        assert dlg._opt_buttons["Spam"].isChecked()
+        assert not dlg.custom_input.isVisible()
+        assert dlg.selected_note() == "Spam"
+
+        # Switch to Custom -> custom_input appears
+        dlg._opt_buttons["Custom"].click()
+        app.processEvents()
+        assert dlg._opt_buttons["Custom"].isChecked()
+        assert dlg.custom_input.isVisible()
+        dlg.custom_input.setText("  VIP Reseller  ")
+        assert dlg.selected_note() == "VIP Reseller"
+    finally:
+        dlg.close()
+
+    # Existing custom note pre-selects Custom and shows clear_btn
+    dlg2 = CustomerNoteDialog(None, buyer_label="buyer_y", current_note="Langganan COD")
+    dlg2.show()
+    app.processEvents()
+    try:
+        assert dlg2._opt_buttons["Custom"].isChecked()
+        assert dlg2.custom_input.isVisible()
+        assert dlg2.custom_input.text() == "Langganan COD"
+        assert dlg2.clear_btn.isVisible()
+        dlg2._on_clear_label()
+        assert dlg2.selected_note() == ""
+    finally:
+        dlg2.close()
+
+    # Tag styles & non-overlapping edit icon geometry
+    s_shp = BuyerCellDelegate.note_tag_style("Order from Shopee", True)
+    s_spm = BuyerCellDelegate.note_tag_style("Spam", True)
+    s_cst = BuyerCellDelegate.note_tag_style("VIP Reseller", True)
+    assert len({s_shp, s_spm, s_cst}) == 3
+
+    cell = QRect(0, 0, 220, 56)
+    row = {"buyer_username": "andi", "recipient_name": "A****i", "recipient_phone": "****89", "note": "Order from Shopee"}
+    tag_r = BuyerCellDelegate.note_tag_rect(cell, "Order from Shopee", app.font())
+    edit_r = BuyerCellDelegate.note_edit_rect(cell, row, app.font())
+    assert not tag_r.isEmpty() and not edit_r.isEmpty()
+    assert edit_r.left() > tag_r.right()
 
 
 if __name__ == "__main__":
