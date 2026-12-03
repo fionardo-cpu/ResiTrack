@@ -55,6 +55,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSplitter,
     QStackedWidget,
     QStyle,
@@ -67,6 +68,7 @@ from PySide6.QtWidgets import (
 from . import __version__, importer
 from .config import assets_dir, load_settings, save_settings
 from .db import DB
+from .calendar_picker import DualCalendarRangeWidget
 from .dialogs import AddDialog, SettingsDialog, ShopeeSyncDialog
 from .icons import svg_icon, svg_pixmap
 from .inspector import InspectorPanel
@@ -90,6 +92,7 @@ from .models import (
     ST_RTS_RETURN,
     ST_TRANSIT,
     ST_UNKNOWN,
+    date_filter_basis_label,
     duplicate_resi_map,
     effective_status,
     format_date_short,
@@ -101,6 +104,7 @@ from .models import (
     payment_short_label,
     recipient_dup_key,
     resolve_date_range,
+    row_contextual_date,
     row_lifecycle,
     row_order_date,
     row_order_timestamp,
@@ -180,10 +184,33 @@ class _BaseRowDelegate(QStyledItemDelegate):
 
 class BuyerCellDelegate(_BaseRowDelegate):
     @staticmethod
-    def sub_text(row_dict: dict) -> tuple[str, bool]:
-        """Return (subtitle_text, is_recipient) so recipient name & phone always appear under buyer username."""
-        rec_name = (row_dict.get("recipient_name") or "").strip()
-        rec_phone = (row_dict.get("recipient_phone") or "").strip()
+    def _field(row_dict, key: str) -> str:
+        if isinstance(row_dict, dict):
+            return (row_dict.get(key) or "").strip()
+        try:
+            return (row_dict[key] or "").strip()
+        except (KeyError, IndexError, TypeError):
+            return ""
+
+    @staticmethod
+    def is_unidentified_customer(row_dict) -> bool:
+        """True when recipient name or phone is missing, masked, or initials-only."""
+        rec_name = BuyerCellDelegate._field(row_dict, "recipient_name")
+        rec_phone = BuyerCellDelegate._field(row_dict, "recipient_phone")
+        return (
+            not rec_name
+            or not rec_phone
+            or is_masked_blank(rec_name)
+            or is_masked_blank(rec_phone)
+            or ("*" in rec_name)
+            or ("*" in rec_phone)
+        )
+
+    @staticmethod
+    def sub_text(row_dict) -> tuple[str, bool]:
+        """Return (subtitle_text, is_recipient) for recipient display."""
+        rec_name = BuyerCellDelegate._field(row_dict, "recipient_name")
+        rec_phone = BuyerCellDelegate._field(row_dict, "recipient_phone")
         if is_masked_blank(rec_name):
             rec_name = ""
         if is_masked_blank(rec_phone):
@@ -191,7 +218,36 @@ class BuyerCellDelegate(_BaseRowDelegate):
         if rec_name or rec_phone:
             txt = f"{rec_name} ({rec_phone})" if (rec_name and rec_phone) else (rec_name or rec_phone)
             return txt, True
-        return ((row_dict.get("order_sn") or "").strip() or "-", False)
+        return (BuyerCellDelegate._field(row_dict, "order_sn") or "-", False)
+
+    @staticmethod
+    def display_sub_info(row_dict) -> tuple[str, bool, bool]:
+        """Return (subtitle_text, is_full_recipient, show_note_edit) for table cell rendering."""
+        if not BuyerCellDelegate.is_unidentified_customer(row_dict):
+            rec_name = BuyerCellDelegate._field(row_dict, "recipient_name")
+            rec_phone = BuyerCellDelegate._field(row_dict, "recipient_phone")
+            return f"{rec_name} ({rec_phone})", True, False
+        raw_note = BuyerCellDelegate._field(row_dict, "note")
+        note = "" if raw_note.startswith("pkg:") else raw_note
+        return note, False, True
+
+    @staticmethod
+    def note_edit_rect(cell_rect: QRect, row_dict: dict, font: QFont) -> QRect:
+        """Return clickable hit rect for the small edit-note icon under buyer username."""
+        sub_txt, _is_full, show_edit = BuyerCellDelegate.display_sub_info(row_dict)
+        if not show_edit:
+            return QRect()
+        r = cell_rect.adjusted(16, 10, -10, -10)
+        y = r.top() + 22
+        if not sub_txt:
+            return QRect(r.left(), y, 18, 16)
+        f_sub = QFont(font)
+        f_sub.setPointSizeF(8.5)
+        fm = QFontMetrics(f_sub)
+        max_txt_w = max(0, r.width() - 20)
+        elided = fm.elidedText(sub_txt, Qt.ElideRight, max_txt_w)
+        tw = min(max_txt_w, fm.horizontalAdvance(elided))
+        return QRect(r.left() + tw + 4, y, 18, 16)
 
     def paint(self, painter: QPainter, option, index):
         painter.save()
@@ -201,7 +257,7 @@ class BuyerCellDelegate(_BaseRowDelegate):
 
         r = option.rect.adjusted(16, 10, -10, -10)
         buyer = (d.get("buyer_username") or "").strip() or "Tanpa Username"
-        sub_txt, is_rec = self.sub_text(d)
+        sub_txt, is_full, show_edit = self.display_sub_info(d)
 
         f_top = QFont(option.font)
         f_top.setPointSize(10)
@@ -212,16 +268,26 @@ class BuyerCellDelegate(_BaseRowDelegate):
         painter.drawText(r.left(), r.top(), r.width(), 20, Qt.AlignLeft | Qt.AlignVCenter,
                          fm1.elidedText(buyer, Qt.ElideRight, r.width()))
 
-        if is_rec:
-            f_sub = QFont(option.font)
-            f_sub.setPointSizeF(8.5)
-        else:
-            f_sub = QFont("Consolas", 8.5)
+        f_sub = QFont(option.font)
+        f_sub.setPointSizeF(8.5)
         painter.setFont(f_sub)
-        painter.setPen(QColor(t["text_muted"]))
         fm2 = QFontMetrics(f_sub)
-        painter.drawText(r.left(), r.top() + 21, r.width(), 18, Qt.AlignLeft | Qt.AlignVCenter,
-                         fm2.elidedText(sub_txt, Qt.ElideRight, r.width()))
+        if is_full:
+            painter.setPen(QColor(t["text_muted"]))
+            painter.drawText(r.left(), r.top() + 21, r.width(), 18, Qt.AlignLeft | Qt.AlignVCenter,
+                             fm2.elidedText(sub_txt, Qt.ElideRight, r.width()))
+        elif show_edit:
+            if sub_txt:
+                max_txt_w = max(0, r.width() - 20)
+                elided = fm2.elidedText(sub_txt, Qt.ElideRight, max_txt_w)
+                painter.setPen(QColor(t["text_secondary"]))
+                painter.drawText(r.left(), r.top() + 21, max_txt_w, 18, Qt.AlignLeft | Qt.AlignVCenter, elided)
+            icon_rect = self.note_edit_rect(option.rect, d, option.font)
+            if not icon_rect.isEmpty():
+                hovered_note = getattr(self._table, "hovered_note_row", -1) == index.row()
+                icon_col = t["accent"] if hovered_note else t["text_muted"]
+                pm = svg_pixmap("edit", icon_col, 12)
+                painter.drawPixmap(icon_rect.left() + 1, icon_rect.top() + 2, pm)
         painter.restore()
 
 
@@ -516,19 +582,34 @@ class EventCellDelegate(_BaseRowDelegate):
 
 
 class HoverTableView(QTableView):
-    """QTableView subclass tracking full-row hover, inline copy-resi icons, and duplicate badges."""
+    """QTableView subclass tracking full-row hover, inline copy-resi icons, duplicate badges, and note edits."""
 
     copy_resi_requested = Signal(str)
     duplicate_badge_clicked = Signal(str, QPoint)
+    edit_note_requested = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.hovered_row = -1
         self.hovered_copy_row = -1
         self.hovered_dup_row = -1
+        self.hovered_note_row = -1
         self.copied_resi = ""
         self.duplicate_view_mode = False
         self.setMouseTracking(True)
+
+    def _hit_note_edit(self, pos) -> tuple[int, str]:
+        idx = self.indexAt(pos)
+        if not idx.isValid() or idx.column() != COL["buyer"]:
+            return -1, ""
+        d = self.model().index(idx.row(), 0).data(ROW_DATA_ROLE)
+        if not isinstance(d, dict):
+            return -1, ""
+        resi = d.get("resi") or ""
+        edit_rect = BuyerCellDelegate.note_edit_rect(self.visualRect(idx), d, self.font())
+        if not edit_rect.isEmpty() and edit_rect.adjusted(-3, -2, 4, 2).contains(pos):
+            return idx.row(), resi
+        return -1, ""
 
     def _hit_copy_resi(self, pos) -> tuple[int, str]:
         idx = self.indexAt(pos)
@@ -575,14 +656,17 @@ class HoverTableView(QTableView):
         new_row = idx.row() if idx.isValid() else -1
         copy_row, _resi = self._hit_copy_resi(pos)
         dup_row, _dresi, _drect = self._hit_dup_badge(pos)
+        note_row, _nresi = self._hit_note_edit(pos)
         changed = (
             (new_row != self.hovered_row)
             or (copy_row != self.hovered_copy_row)
             or (dup_row != self.hovered_dup_row)
+            or (note_row != self.hovered_note_row)
         )
         self.hovered_row = new_row
         self.hovered_copy_row = copy_row
         self.hovered_dup_row = dup_row
+        self.hovered_note_row = note_row
         self.viewport().setCursor(
             Qt.PointingHandCursor if new_row != -1 else Qt.ArrowCursor
         )
@@ -593,6 +677,11 @@ class HoverTableView(QTableView):
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
             pos = event.position().toPoint()
+            note_row, note_resi = self._hit_note_edit(pos)
+            if note_row != -1 and note_resi:
+                self.edit_note_requested.emit(note_resi)
+                event.accept()
+                return
             copy_row, resi = self._hit_copy_resi(pos)
             if copy_row != -1 and resi:
                 self.copy_resi_requested.emit(resi)
@@ -612,10 +701,12 @@ class HoverTableView(QTableView):
             (self.hovered_row != -1)
             or (self.hovered_copy_row != -1)
             or (self.hovered_dup_row != -1)
+            or (self.hovered_note_row != -1)
         )
         self.hovered_row = -1
         self.hovered_copy_row = -1
         self.hovered_dup_row = -1
+        self.hovered_note_row = -1
         self.viewport().setCursor(Qt.ArrowCursor)
         if changed:
             self.viewport().update()
@@ -658,7 +749,8 @@ _DATE_PRESET_ITEMS: list[tuple[str, str]] = [
     ("last_7d", "7 Hari"),
     ("this_month", "Bulan Ini"),
     ("last_month", "Bulan Lalu"),
-    ("custom", "Rentang..."),
+    ("last_3m", "3 Bulan"),
+    ("custom", "Pilih Tanggal"),
 ]
 _DATE_PRESET_LABELS = dict(_DATE_PRESET_ITEMS)
 
@@ -683,6 +775,7 @@ class FilterProxy(QSortFilterProxyModel):
         self.dup_filter: str = ""
         self.date_from: date | None = None
         self.date_to: date | None = None
+        self.date_basis_status: str = ""
 
     def filterAcceptsRow(self, row, parent):
         d = self.sourceModel().index(row, 0, parent).data(ROW_DATA_ROLE)
@@ -708,9 +801,9 @@ class FilterProxy(QSortFilterProxyModel):
             if self.category and row_lc != self.category:
                 return False
 
-        # 2. Date range filter (Order Date)
+        # 2. Contextual Date range filter (Payout / Delivered / Canceled / Order Date)
         if self.date_from is not None or self.date_to is not None:
-            od = row_order_date(d)
+            od = row_contextual_date(d, self.date_basis_status)
             if od is None:
                 return False
             if self.date_from is not None and od < self.date_from:
@@ -755,7 +848,7 @@ class FilterProxy(QSortFilterProxyModel):
                         "buyer_username", "order_sn", "resi", "courier",
                         "recipient_name", "recipient_phone", "recipient_address", "city",
                         "product", "order_status", "status",
-                        "cancel_by", "cancel_reason", "payment_method", "last_event",
+                        "cancel_by", "cancel_reason", "payment_method", "last_event", "note",
                     )),
                     format_shopee_status(d),
                 ]
@@ -828,6 +921,7 @@ class FilterPopover(QFrame):
         self.setObjectName("FilterPopover")
         self.setFixedWidth(356)
         self._date_preset = ""
+        self._syncing_dates = False
         self._anchor_widget: QWidget | None = None
         self._closed_by_anchor = False
         self._closed_at = 0.0
@@ -917,39 +1011,32 @@ class FilterPopover(QFrame):
         s_lay.addStretch(1)
         self._tabs_stack.addWidget(pg_status)
 
-        # ---- Page 1: Tanggal Pesanan
+        # ---- Page 1: Tanggal Kontekstual (Dual-Month 2-Click Picker + Preset Rail)
         pg_date = QWidget()
         d_lay = QVBoxLayout(pg_date)
         d_lay.setContentsMargins(0, 2, 0, 0)
-        d_lay.setSpacing(10)
+        d_lay.setSpacing(8)
 
-        dt_grid = QGridLayout()
-        dt_grid.setHorizontalSpacing(6)
-        dt_grid.setVerticalSpacing(6)
-        self._date_btns: dict[str, QPushButton] = {}
-        for idx, (dk, dlbl) in enumerate(_DATE_PRESET_ITEMS):
-            b = QPushButton(dlbl)
-            b.setObjectName("PresetChip")
-            b.setCheckable(True)
-            b.setChecked(dk == "")
-            b.setCursor(Qt.PointingHandCursor)
-            b.clicked.connect(lambda _c=False, p=dk: self._set_date_preset(p))
-            self._date_btns[dk] = b
-            dt_grid.addWidget(b, idx // 2, idx % 2)
-        d_lay.addLayout(dt_grid)
+        self._cal_picker = DualCalendarRangeWidget()
+        self._cal_picker.preset_selected.connect(self._set_date_preset)
+        self._cal_picker.range_selected.connect(self._on_calendar_range_selected)
+        self._date_btns: dict[str, QPushButton] = self._cal_picker.preset_buttons
+        d_lay.addWidget(self._cal_picker)
 
         self._date_range_row = QWidget()
         dr_lay = QHBoxLayout(self._date_range_row)
-        dr_lay.setContentsMargins(0, 2, 0, 0)
+        dr_lay.setContentsMargins(146, 2, 0, 0)
         dr_lay.setSpacing(6)
         today_qd = QDate.currentDate()
         month_start_qd = QDate(today_qd.year(), today_qd.month(), 1)
         self._dt_from = QDateEdit(month_start_qd)
         self._dt_from.setCalendarPopup(True)
         self._dt_from.setDisplayFormat("dd/MM/yyyy")
+        self._dt_from.setMaximumDate(today_qd)
         self._dt_to = QDateEdit(today_qd)
         self._dt_to.setCalendarPopup(True)
         self._dt_to.setDisplayFormat("dd/MM/yyyy")
+        self._dt_to.setMaximumDate(today_qd)
         self._dt_from.dateChanged.connect(self._on_custom_date_changed)
         self._dt_to.dateChanged.connect(self._on_custom_date_changed)
         lbl_sd = QLabel("s/d")
@@ -1031,10 +1118,38 @@ class FilterPopover(QFrame):
         self._sync_tab_badges()
         apply_ui_cursors(self)
 
+    def set_theme(self, is_dark: bool) -> None:
+        if hasattr(self, "_cal_picker"):
+            self._cal_picker.set_theme(is_dark)
+
+    def set_date_basis(self, label: str) -> None:
+        if hasattr(self, "_cal_picker"):
+            self._cal_picker.set_basis_label(label)
+
+    def _reposition_to_anchor(self) -> None:
+        anchor = self._anchor_widget
+        self.adjustSize()
+        if anchor is None:
+            return
+        pos = anchor.mapToGlobal(anchor.rect().bottomRight())
+        x = pos.x() - self.width()
+        y = pos.y() + 6
+        scr = anchor.screen() or QApplication.primaryScreen()
+        if scr is not None:
+            geo = scr.availableGeometry()
+            x = max(geo.left() + 8, min(x, geo.right() - self.width() - 8))
+            y = max(geo.top() + 8, min(y, geo.bottom() - self.sizeHint().height() - 8))
+        self.move(x, y)
+
     def _set_tab(self, idx: int) -> None:
         self._tabs_stack.setCurrentIndex(idx)
         for i, b in enumerate(self._tab_btns):
             b.setChecked(i == idx)
+        self.setFixedWidth(656 if idx == 1 else 356)
+        if self.isVisible():
+            self._reposition_to_anchor()
+        else:
+            self.adjustSize()
 
     def _sync_tab_badges(self) -> None:
         st = self.state()
@@ -1050,17 +1165,45 @@ class FilterPopover(QFrame):
         self._tab_date.setText(f"Tanggal · {n_dt}" if n_dt else "Tanggal")
         self._tab_other.setText(f"Lainnya · {n_oth}" if n_oth else "Lainnya")
 
+    def _current_custom_dates(self) -> tuple[date, date]:
+        qf = self._dt_from.date()
+        qt = self._dt_to.date()
+        return date(qf.year(), qf.month(), qf.day()), date(qt.year(), qt.month(), qt.day())
+
     def _set_date_preset(self, preset: str) -> None:
         self._date_preset = preset
-        for k, b in self._date_btns.items():
-            b.setChecked(k == preset)
+        c_from, c_to = self._current_custom_dates()
+        d1, d2 = resolve_date_range(preset, c_from, c_to)
+        if hasattr(self, "_cal_picker"):
+            self._cal_picker.set_preset(preset)
+            self._cal_picker.set_range(d1, d2)
         self._date_range_row.setVisible(preset == "custom")
         self._sync_tab_badges()
         self.adjustSize()
         self.filters_changed.emit()
 
+    def _on_calendar_range_selected(self, d1: date, d2: date) -> None:
+        if d1 > d2:
+            d1, d2 = d2, d1
+        self._syncing_dates = True
+        try:
+            self._dt_from.setDate(QDate(d1.year, d1.month, d1.day))
+            self._dt_to.setDate(QDate(d2.year, d2.month, d2.day))
+        finally:
+            self._syncing_dates = False
+        self._date_preset = "custom"
+        self._date_range_row.show()
+        self._sync_tab_badges()
+        self.adjustSize()
+        self.filters_changed.emit()
+
     def _on_custom_date_changed(self, *_args) -> None:
+        if self._syncing_dates:
+            return
         if self._date_preset == "custom":
+            c_from, c_to = self._current_custom_dates()
+            if hasattr(self, "_cal_picker"):
+                self._cal_picker.set_range(c_from, c_to)
             self._sync_tab_badges()
             self.filters_changed.emit()
 
@@ -1161,8 +1304,9 @@ class FilterPopover(QFrame):
                 b.setChecked(k == "")
         elif group == "date":
             self._date_preset = ""
-            for k, b in self._date_btns.items():
-                b.setChecked(k == "")
+            if hasattr(self, "_cal_picker"):
+                self._cal_picker.set_preset("")
+                self._cal_picker.set_range(None, None)
             self._date_range_row.hide()
             self.adjustSize()
         self._sync_preset_state()
@@ -1175,8 +1319,9 @@ class FilterPopover(QFrame):
         for k, b in self._dup_btns.items():
             b.setChecked(k == "")
         self._date_preset = ""
-        for k, b in self._date_btns.items():
-            b.setChecked(k == "")
+        if hasattr(self, "_cal_picker"):
+            self._cal_picker.set_preset("")
+            self._cal_picker.set_range(None, None)
         self._date_range_row.hide()
         self.adjustSize()
         self._sync_preset_state()
@@ -1185,16 +1330,7 @@ class FilterPopover(QFrame):
     def show_below(self, anchor: QWidget) -> None:
         self._anchor_widget = anchor
         self._closed_by_anchor = False
-        self.adjustSize()
-        pos = anchor.mapToGlobal(anchor.rect().bottomRight())
-        x = pos.x() - self.width()
-        y = pos.y() + 6
-        scr = anchor.screen() or QApplication.primaryScreen()
-        if scr is not None:
-            geo = scr.availableGeometry()
-            x = max(geo.left() + 8, min(x, geo.right() - self.width() - 8))
-            y = max(geo.top() + 8, min(y, geo.bottom() - self.sizeHint().height() - 8))
-        self.move(x, y)
+        self._reposition_to_anchor()
         self.show()
 
     def hideEvent(self, event) -> None:
@@ -1653,6 +1789,8 @@ class MainWindow(QMainWindow):
         self.btn_theme.setIcon(svg_icon("sun" if is_dark else "moon", t["text_secondary"], 14))
         self.btn_theme.setText("Terang" if is_dark else "Gelap")
         self._refresh_filter_btn_state()
+        if hasattr(self, "_filter_popover"):
+            self._filter_popover.set_theme(is_dark)
         self._rebuild_filter_chips()
 
         self._refresh_batch_button_state()
@@ -1890,6 +2028,7 @@ class MainWindow(QMainWindow):
 
         seg_bar = QFrame()
         seg_bar.setObjectName("SegmentedBar")
+        seg_bar.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
         seg_lay = QHBoxLayout(seg_bar)
         seg_lay.setContentsMargins(2, 2, 2, 2)
         seg_lay.setSpacing(2)
@@ -1898,8 +2037,10 @@ class MainWindow(QMainWindow):
             b = QPushButton(text)
             b.setObjectName("SegBtn")
             b.setCheckable(True)
+            b.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
             b.setCursor(Qt.PointingHandCursor)
             b.clicked.connect(lambda _c=False, ck=cat_key: self._on_nav_clicked(ck, ""))
+            self._fit_seg_btn(b)
             seg_lay.addWidget(b)
             return b
 
@@ -1912,6 +2053,7 @@ class MainWindow(QMainWindow):
         self.search = QLineEdit()
         self.search.setObjectName("SearchInput")
         self.search.setCursor(Qt.IBeamCursor)
+        self.search.setMinimumWidth(140)
         self.search.setMinimumHeight(34)
         self.search.setClearButtonEnabled(True)
         self.search.setPlaceholderText("Cari resi, no. pesanan, buyer...")
@@ -2027,6 +2169,7 @@ class MainWindow(QMainWindow):
 
         self.table.copy_resi_requested.connect(self._copy_resi_inline)
         self.table.duplicate_badge_clicked.connect(self._on_duplicate_badge_clicked)
+        self.table.edit_note_requested.connect(self._edit_customer_note)
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._context_menu)
         self.table.selectionModel().selectionChanged.connect(self._on_table_selection_changed)
@@ -2092,7 +2235,6 @@ class MainWindow(QMainWindow):
 
         # ---- 3. Right Native Inspector Panel
         self.inspector = InspectorPanel()
-        self.inspector.setMinimumWidth(330)
         self.inspector.refresh_requested.connect(self.track_single_resi)
         self.inspector.track_many_requested.connect(lambda rows: self.track_rows(rows))
         self.inspector.copy_toast.connect(self.statusBar().showMessage)
@@ -2109,7 +2251,7 @@ class MainWindow(QMainWindow):
         self._split.addWidget(self.inspector)
         self._split.setStretchFactor(0, 1)
         self._split.setStretchFactor(1, 0)
-        self._split.setSizes([815, 337])
+        self._split.setSizes([815, InspectorPanel.PANEL_WIDTH])
 
         root.addWidget(self._split, 1)
         self.setCentralWidget(central)
@@ -2267,14 +2409,19 @@ class MainWindow(QMainWindow):
         if st["date_preset"]:
             dp = st["date_preset"]
             d_from, d_to = st["date_from"], st["date_to"]
+            basis_lbl = date_filter_basis_label(getattr(self.proxy, "date_basis_status", ""))
             if dp == "custom" and d_from is not None and d_to is not None:
-                dlbl = f"{format_date_short(d_from)} – {format_date_short(d_to)}  ×"
+                dlbl = (
+                    f"{basis_lbl}: {format_date_short(d_from)}  ×"
+                    if d_from == d_to
+                    else f"{basis_lbl}: {format_date_short(d_from)} – {format_date_short(d_to)}  ×"
+                )
             else:
-                dlbl = f"{_DATE_PRESET_LABELS.get(dp, dp)}  ×"
+                dlbl = f"{basis_lbl}: {_DATE_PRESET_LABELS.get(dp, dp)}  ×"
             dtip = (
-                f"Tanggal: {format_date_short(d_from)} s/d {format_date_short(d_to)}"
+                f"{basis_lbl}: {format_date_short(d_from)} s/d {format_date_short(d_to)}"
                 if (d_from is not None and d_to is not None)
-                else ""
+                else basis_lbl
             )
             chips.append(("date", dlbl, False, dtip))
 
@@ -2377,6 +2524,9 @@ class MainWindow(QMainWindow):
         self.proxy.dup_filter = st["dup_filter"]
         self.proxy.date_from = st["date_from"]
         self.proxy.date_to = st["date_to"]
+        basis_st = "" if (self.show_archived or is_dup_view) else self.active_status_filter
+        self.proxy.date_basis_status = basis_st
+        self._filter_popover.set_date_basis(date_filter_basis_label(basis_st))
 
         self.proxy.invalidateFilter()
         self._refresh_filter_btn_state()
@@ -2490,6 +2640,14 @@ class MainWindow(QMainWindow):
             sm.blockSignals(False)
         self._refresh_inspector()
 
+    @staticmethod
+    def _fit_seg_btn(btn: QPushButton) -> None:
+        f = QFont(btn.font())
+        f.setWeight(QFont.DemiBold)
+        tw = max(btn.fontMetrics().horizontalAdvance(btn.text()), QFontMetrics(f).horizontalAdvance(btn.text()))
+        btn.setMinimumWidth(tw + 28)
+        btn.updateGeometry()
+
     def _update_nav_counts(self):
         rows = self.db.all(include_archived=False)
         all_dicts = [dict(r) for r in rows]
@@ -2536,6 +2694,8 @@ class MainWindow(QMainWindow):
             self._seg_active.setText(f"Berjalan · {n_active}")
             self._seg_done.setText(f"Selesai · {n_done}")
             self._seg_other.setText(f"Lainnya · {n_other}")
+            for seg_b in (self._seg_all, self._seg_active, self._seg_done, self._seg_other):
+                self._fit_seg_btn(seg_b)
 
         self.btn_arch.set_count(self.db.archived_count())
 
@@ -2607,7 +2767,7 @@ class MainWindow(QMainWindow):
             self._split.setHandleWidth(1)
             self.inspector.show()
             total_w = max(800, self._split.width())
-            insp_w = min(max(340, self._saved_inspector_width), max(340, int(total_w * 0.45)))
+            insp_w = InspectorPanel.PANEL_WIDTH
             self._split.setSizes([max(400, total_w - insp_w), insp_w])
         if save:
             self.settings["inspector_open"] = True
@@ -3533,6 +3693,24 @@ class MainWindow(QMainWindow):
         QGuiApplication.clipboard().setText(resi)
         self.table.flash_copied_resi(resi)
         self.statusBar().showMessage(f"Nomor resi {resi} disalin ke clipboard.")
+
+    def _edit_customer_note(self, resi: str):
+        row = self.db.get(resi)
+        if not row:
+            return
+        raw_note = (row["note"] or "").strip()
+        cur_note = "" if raw_note.startswith("pkg:") else raw_note
+        buyer_lbl = (row["buyer_username"] or "").strip() or resi
+        val, ok = QInputDialog.getText(
+            self,
+            "Catatan Orderan",
+            f"Catatan kecil untuk {buyer_lbl}:",
+            text=cur_note,
+        )
+        if ok:
+            self.db.update_field(resi, "note", val.strip())
+            self.refresh_one(resi)
+            self.statusBar().showMessage("Catatan orderan disimpan.")
 
     def _archive_rows(self, rows: list[dict], archived: bool = True):
         self.db.set_archived([r["resi"] for r in rows], archived)

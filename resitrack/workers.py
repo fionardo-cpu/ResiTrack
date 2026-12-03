@@ -169,6 +169,18 @@ class ShopeeSyncWorker(QRunnable):
                 elif res == "updated":
                     upd += 1
                     changed_resis.append(r["resi"])
+            if not self.cancelled and hasattr(self.client, "escrow_release_map"):
+                try:
+                    needs_backfill = (
+                        hasattr(self.db, "has_completed_missing_escrow_time")
+                        and self.db.has_completed_missing_escrow_time()
+                    )
+                    esc_days = 60 if needs_backfill else min(max(int(self.days or 1), 3), 15)
+                    rel_map = self.client.escrow_release_map(days=esc_days)
+                    if rel_map and hasattr(self.db, "update_escrow_release_times"):
+                        upd += int(self.db.update_escrow_release_times(rel_map) or 0)
+                except Exception:
+                    pass
             self._safe_emit(self.signals.sync_completed, new, upd, changed_resis)
             self._safe_emit(self.signals.finished, f"Sync Shopee selesai: {len(records)} resi ({new} baru, {upd} diperbarui).")
         except Exception as e:  # noqa: BLE001

@@ -658,9 +658,9 @@ QPushButton#SegBtn {{
     color: {t["text_secondary"]};
     border: 1px solid transparent;
     border-radius: 7px;
-    padding: 4px 9px;
+    padding: 5px 12px;
     font-size: 11.5px;
-    font-weight: 500;
+    font-weight: 600;
 }}
 QPushButton#SegBtn:hover {{
     color: {t["text_primary"]};

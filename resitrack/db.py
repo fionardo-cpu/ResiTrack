@@ -15,6 +15,7 @@ from .models import (
     CAT_OTHER,
     ST_CANCELED_BUYER,
     ST_CANCELED_SYSTEM,
+    ST_COMPLETED,
     ST_DELIVERED,
     ST_ERROR,
     ST_PENDING,
@@ -62,6 +63,8 @@ CREATE TABLE IF NOT EXISTS shipments (
     total_payment      INTEGER DEFAULT 0,        -- Total Pembayaran pembeli (IDR)
     payment_details_json TEXT DEFAULT '{}',      -- Rincian biaya pesanan (subtotal, ongkir, voucher, layanan)
     order_date         TEXT DEFAULT '',          -- Waktu pesanan dibuat (YYYY-MM-DD atau YYYY-MM-DD HH:MM)
+    escrow_release_time TEXT DEFAULT '',         -- Waktu dana dilepaskan ke penjual (Shopee get_escrow_list)
+    status_time        TEXT DEFAULT '',          -- Waktu perubahan status final (batal / selesai / pengembalian)
     created_at         TEXT,
     last_checked       TEXT DEFAULT ''
 );
@@ -73,7 +76,7 @@ FIELDS = [
     "resi", "courier", "order_sn", "buyer_username", "recipient_name",
     "recipient_phone", "city", "recipient_address", "product", "order_source", "order_status",
     "cancel_by", "cancel_reason", "payment_method", "total_payment",
-    "payment_details_json", "order_date", "note"
+    "payment_details_json", "order_date", "escrow_release_time", "status_time", "note"
 ]
 
 
@@ -153,6 +156,8 @@ class DB:
             "ALTER TABLE shipments ADD COLUMN payment_details_json TEXT DEFAULT '{}'",
             "ALTER TABLE shipments ADD COLUMN order_date TEXT DEFAULT ''",
             "ALTER TABLE shipments ADD COLUMN recipient_address TEXT DEFAULT ''",
+            "ALTER TABLE shipments ADD COLUMN escrow_release_time TEXT DEFAULT ''",
+            "ALTER TABLE shipments ADD COLUMN status_time TEXT DEFAULT ''",
         ):
             try:
                 self.conn.execute(ddl)
@@ -319,6 +324,12 @@ class DB:
             d_od = (dup["order_date"] or "").strip()
             if d_od and (not cur_od or (len(d_od) > len(cur_od) and d_od.startswith(cur_od))):
                 updates["order_date"] = d_od
+
+            for tf_name in ("escrow_release_time", "status_time"):
+                cur_tv = ((updates.get(tf_name, keeper[tf_name] if tf_name in keeper.keys() else "")) or "").strip()
+                d_tv = ((dup[tf_name] if tf_name in dup.keys() else "") or "").strip()
+                if d_tv and (not cur_tv or len(d_tv) > len(cur_tv)):
+                    updates[tf_name] = d_tv
 
             if int(updates.get("total_payment", keeper["total_payment"]) or 0) == 0 and int(dup["total_payment"] or 0) > 0:
                 updates["total_payment"] = int(dup["total_payment"])
@@ -509,6 +520,12 @@ class DB:
             ex_od = (row["order_date"] or "").strip()
             if in_od and (not ex_od or (len(in_od) > len(ex_od) and in_od.startswith(ex_od))):
                 changes["order_date"] = in_od
+
+            for tf_name in ("escrow_release_time", "status_time"):
+                in_tv = (data.get(tf_name) or "").strip()
+                ex_tv = (row[tf_name] or "").strip()
+                if in_tv and (not ex_tv or (len(in_tv) > len(ex_tv) and in_tv.startswith(ex_tv))):
+                    changes[tf_name] = in_tv
 
             in_tp = int(data.get("total_payment") or 0)
             if in_tp > 0 and int(row["total_payment"] or 0) == 0:
@@ -947,6 +964,50 @@ class DB:
             if stats["updated"] > 0:
                 self.conn.commit()
         return stats
+
+    def update_escrow_release_times(self, release_map: dict[str, str]) -> int:
+        """Backfill escrow_release_time (and blank status_time) by normalized order_sn."""
+        if not release_map:
+            return 0
+        updated = 0
+        with self._lock:
+            for sn, rel_time in release_map.items():
+                sn_norm = _norm_order_sn(sn)
+                rt = (rel_time or "").strip()
+                if not sn_norm or not rt:
+                    continue
+                rows = self.conn.execute(
+                    "SELECT id, escrow_release_time, status_time FROM shipments WHERE UPPER(TRIM(order_sn))=?",
+                    (sn_norm,),
+                ).fetchall()
+                for row in rows:
+                    ex_esc = (row["escrow_release_time"] or "").strip()
+                    ex_st = (row["status_time"] or "").strip()
+                    ch: dict[str, str] = {}
+                    if not ex_esc or (len(rt) > len(ex_esc) and rt.startswith(ex_esc)):
+                        ch["escrow_release_time"] = rt
+                    if not ex_st:
+                        ch["status_time"] = rt
+                    if ch:
+                        sets = ",".join(f"{k}=?" for k in ch)
+                        self.conn.execute(
+                            f"UPDATE shipments SET {sets} WHERE id=?",
+                            (*ch.values(), row["id"]),
+                        )
+                        updated += 1
+            if updated > 0:
+                self.conn.commit()
+        return updated
+
+    def has_completed_missing_escrow_time(self) -> bool:
+        """Return True when any COMPLETED / Selesai order with an order_sn still lacks escrow_release_time."""
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT 1 FROM shipments WHERE status=? AND TRIM(COALESCE(order_sn,''))!='' "
+                "AND TRIM(COALESCE(escrow_release_time,''))='' LIMIT 1",
+                (ST_COMPLETED,),
+            ).fetchone()
+            return row is not None
 
     def close(self) -> None:
         with self._lock:

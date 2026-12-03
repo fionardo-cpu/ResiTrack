@@ -3771,6 +3771,244 @@ def test_same_window_identity_fallback_different_phone_and_guards():
             db.close()
 
 
+def test_escrow_release_contextual_date_filter_dual_calendar_ui_fit_and_note_edit():
+    import json
+    import tempfile
+    from datetime import date, datetime
+    from pathlib import Path
+    from unittest import mock
+    from PySide6.QtCore import QRect
+    from PySide6.QtGui import QFont, QFontMetrics
+    from PySide6.QtWidgets import QApplication
+    import resitrack.config as cfg
+    import resitrack.main_window as mw_mod
+    from resitrack.db import DB
+    from resitrack.models import ST_COMPLETED, ST_DELIVERED, ST_TRANSIT, TrackEvent, TrackResult, row_contextual_date
+    from resitrack.shopee_api import ShopeeClient
+    from resitrack.theme import build_stylesheet
+
+    # 1. ShopeeClient.escrow_release_map + sync() escrow_release_time
+    sh = ShopeeClient({
+        "shopee_partner_id": "123",
+        "shopee_partner_key": "k",
+        "shopee_shop_id": "456",
+        "shopee_refresh_token": "rt",
+        "shopee_access_token": "at",
+        "shopee_token_expire_at": 9999999999,
+    })
+    ts_created = int(datetime(2026, 11, 19, 22, 37).timestamp())
+    ts_released = int(datetime(2026, 11, 24, 16, 47).timestamp())
+
+    def fake_get(path, params, _retry=True):
+        if path == "/api/v2/order/get_order_list":
+            return {"order_list": [{"order_sn": "261119PAYOUT01", "order_status": "COMPLETED"}], "more": False}
+        if path == "/api/v2/order/get_order_detail":
+            return {
+                "order_list": [{
+                    "order_sn": "261119PAYOUT01",
+                    "order_status": "COMPLETED",
+                    "create_time": ts_created,
+                    "update_time": ts_released,
+                    "buyer_username": "buyer_payout",
+                    "shipping_carrier": "SPX",
+                    "package_list": [{"package_number": "P1"}],
+                    "recipient_address": {"name": "Sari", "phone": "081234567890", "city": "KOTA BEKASI", "state": "JAWA BARAT", "full_address": "Jl. Mawar 1"},
+                    "item_list": [{"item_name": "Sarung", "model_name": "Hitam", "model_quantity_purchased": 1, "model_discounted_price": 100000}],
+                }]
+            }
+        if path == "/api/v2/payment/get_escrow_list":
+            return {
+                "escrow_list": [{"order_sn": "261119PAYOUT01", "escrow_release_time": ts_released, "payout_amount": 95000}],
+                "more": False,
+            }
+        if path == "/api/v2/payment/get_escrow_detail":
+            return {"order_income": {"escrow_amount": 95000}}
+        if path == "/api/v2/logistics/get_tracking_number":
+            return {"tracking_number": "SPXID_PAYOUT_01"}
+        return {}
+
+    with mock.patch.object(sh, "get", side_effect=fake_get):
+        rel = sh.escrow_release_map(days=10)
+        assert rel == {"261119PAYOUT01": "2026-11-24 16:47"}
+        recs = sh.sync(days=10)
+        assert len(recs) == 1
+        assert recs[0]["escrow_release_time"] == "2026-11-24 16:47"
+        assert recs[0]["status_time"] == "2026-11-24 16:47"
+
+    # 2. Contextual date filter per active sidebar status
+    row_completed = {
+        "resi": "SPX_COMP",
+        "order_sn": "261119PAYOUT01",
+        "order_date": "2026-11-19 22:37",
+        "escrow_release_time": "2026-11-24 16:47",
+        "status": ST_COMPLETED,
+        "events_json": json.dumps([{"time": "2026-11-21 15:00", "description": "Pesanan tiba di alamat tujuan. diterima oleh Sari"}]),
+    }
+    row_delivered = {
+        "resi": "SPX_DELIV",
+        "order_sn": "261120DELIV01",
+        "order_date": "2026-11-20 10:00",
+        "status": ST_DELIVERED,
+        "last_event_time": "2026-11-26 14:20",
+        "events_json": json.dumps([{"time": "2026-11-26 14:20", "description": "Pesanan tiba di alamat tujuan. diterima oleh Budi"}]),
+    }
+    assert row_contextual_date(row_completed, "") == date(2026, 11, 19)
+    assert row_contextual_date(row_completed, ST_COMPLETED) == date(2026, 11, 24)
+    assert row_contextual_date(row_delivered, "") == date(2026, 11, 20)
+    assert row_contextual_date(row_delivered, ST_DELIVERED) == date(2026, 11, 26)
+
+    # 3. UI checks: DualCalendarRangeWidget 2-click range, SegBtn fit, Inspector fit, Note edit icon
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        db_path = tmp / "v130.db"
+        settings_path = tmp / "settings.json"
+        settings_path.write_text('{"theme": "light", "inspector_open": true}', encoding="utf-8")
+
+        db = DB(db_path)
+        try:
+            db.upsert({
+                "resi": "SPXID_PAYOUT_01",
+                "courier": "SPX",
+                "order_sn": "261119PAYOUT01",
+                "buyer_username": "ghizeell",
+                "recipient_name": "Ichwan Ridwan Kosasih",
+                "recipient_phone": "081320010876",
+                "city": "KAB. BEKASI, JAWA BARAT",
+                "recipient_address": "Puri Cikarang Hijau Blok F4 no 7 RT 006 RW 010, Cikarang Utara",
+                "product": "MasKo - Sarung Instan Kekinian Cover Casing Bisa COD fleksibel (Hitam,Jumbo)",
+                "order_date": "2026-11-19 22:37",
+                "escrow_release_time": "2026-11-24 16:47",
+                "status": ST_COMPLETED,
+                "order_status": "COMPLETED",
+            })
+            db.upsert({
+                "resi": "SPXID06729137211B",
+                "courier": "SPX",
+                "order_sn": "261119PAYOUT02",
+                "buyer_username": "nazma42",
+                "recipient_name": "Ichwan Ridwan Kosasih",
+                "recipient_phone": "081320010876",
+                "city": "KAB. BEKASI, JAWA BARAT",
+                "order_date": "2026-11-19 21:00",
+                "status": ST_COMPLETED,
+                "order_status": "COMPLETED",
+            })
+            # Unidentified customer rows (empty + masked initials)
+            db.upsert({
+                "resi": "SPX_BLANK_CUST",
+                "courier": "SPX",
+                "order_sn": "261201RDMG1AY9",
+                "buyer_username": "putri2418",
+                "order_date": "2026-12-01 22:48",
+                "status": ST_TRANSIT,
+            })
+            db.upsert({
+                "resi": "SPX_INIT_CUST",
+                "courier": "SPX",
+                "order_sn": "261120RXDNYWXH",
+                "buyer_username": "enh2ryl4ij",
+                "recipient_name": "R******a",
+                "recipient_phone": "******03",
+                "order_date": "2026-11-20 14:01",
+            })
+            db.save_tracking(
+                "SPX_INIT_CUST",
+                TrackResult(
+                    resi="SPX_INIT_CUST",
+                    courier="SPX",
+                    status=ST_DELIVERED,
+                    last_event="Pesanan tiba di alamat tujuan.",
+                    last_time="2026-11-26 14:20",
+                    events=[TrackEvent("2026-11-26 14:20", "Pesanan tiba di alamat tujuan.")],
+                ),
+            )
+            assert db.has_completed_missing_escrow_time() is True
+            assert db.update_escrow_release_times({"261119PAYOUT02": "2026-11-25 10:00"}) == 1
+        finally:
+            db.close()
+
+        old_cfg_db, old_cfg_set = cfg.DB_PATH, cfg.SETTINGS_PATH
+        old_load, old_save = mw_mod.load_settings, mw_mod.save_settings
+        try:
+            cfg.DB_PATH = db_path
+            cfg.SETTINGS_PATH = settings_path
+            mw_mod.load_settings = lambda: dict(cfg.DEFAULTS, auto_refresh_minutes=0, inspector_open=True)
+            mw_mod.save_settings = lambda s: None
+
+            app = QApplication.instance() or QApplication([])
+            app.setStyleSheet(build_stylesheet(False))
+            win = mw_mod.MainWindow(auto_sync=False)
+            try:
+                win.resize(1280, 760)
+                win.show()
+                app.processEvents()
+
+                # Segmented bar fit check (even with 3-digit count "Semua · 376")
+                win._seg_all.setText("Semua · 376")
+                win._fit_seg_btn(win._seg_all)
+                app.processEvents()
+                f_b = QFont(win._seg_all.font())
+                f_b.setWeight(QFont.DemiBold)
+                assert win._seg_all.width() >= QFontMetrics(f_b).horizontalAdvance("Semua · 376") + 20
+
+                # BuyerCellDelegate subtitle & edit-note icon rules
+                cell_r = QRect(0, 0, 176, 60)
+                row_full = win.db.get("SPXID_PAYOUT_01")
+                row_blank = win.db.get("SPX_BLANK_CUST")
+                row_init = win.db.get("SPX_INIT_CUST")
+                assert mw_mod.BuyerCellDelegate.display_sub_info(row_full) == ("Ichwan Ridwan Kosasih (081320010876)", True, False)
+                assert mw_mod.BuyerCellDelegate.note_edit_rect(cell_r, row_full, win.table.font()).isEmpty()
+
+                assert mw_mod.BuyerCellDelegate.display_sub_info(row_blank) == ("", False, True)
+                assert not mw_mod.BuyerCellDelegate.note_edit_rect(cell_r, row_blank, win.table.font()).isEmpty()
+
+                assert mw_mod.BuyerCellDelegate.display_sub_info(row_init) == ("", False, True)
+                assert not mw_mod.BuyerCellDelegate.note_edit_rect(cell_r, row_init, win.table.font()).isEmpty()
+
+                # Custom note saved via _edit_customer_note replaces blank/censored subtitle
+                with mock.patch.object(mw_mod.QInputDialog, "getText", return_value=("Orderan asli Shopee", True)):
+                    win._edit_customer_note("SPX_BLANK_CUST")
+                row_blank_upd = win.db.get("SPX_BLANK_CUST")
+                assert mw_mod.BuyerCellDelegate.display_sub_info(row_blank_upd) == ("Orderan asli Shopee", False, True)
+
+                # Inspector width & right-edge non-clipping + Tgl Dana Cair
+                win._select_and_focus_resi("SPXID_PAYOUT_01")
+                app.processEvents()
+                assert win.inspector._body.width() <= win.inspector._scroll.viewport().width()
+                assert win.inspector._courier_tag.geometry().right() <= win.inspector.width()
+                assert win.inspector._lbl_escrow_date.isVisible()
+                assert "24 Nov 2026" in win.inspector._lbl_escrow_date.text()
+
+                # DualCalendarRangeWidget 2-click range selection + contextual status filtering
+                pop = win._filter_popover
+                pop._set_tab(1)
+                assert pop.width() == 656
+                d_start = date(2026, 11, 24)
+                d_end = date(2026, 11, 27)
+                # Click end first then start -> auto-sorts to d_start..d_end
+                pop._cal_picker.click_date(d_end)
+                pop._cal_picker.click_date(d_start)
+                app.processEvents()
+
+                # Active status = Selesai - Dana Cair (ST_COMPLETED): matches Nov 24 & Nov 25 payout dates!
+                win._on_nav_clicked("selesai", ST_COMPLETED)
+                app.processEvents()
+                vis_comp = {win.proxy.index(i, 0).data(mw_mod.Qt.UserRole) for i in range(win.proxy.rowCount())}
+                assert vis_comp == {"SPXID_PAYOUT_01", "SPXID06729137211B"}
+
+                # Active status = Terkirim (ST_DELIVERED): order created Nov 20, delivered Nov 26 -> matches Nov 24..27!
+                win._on_nav_clicked("berjalan", ST_DELIVERED)
+                app.processEvents()
+                vis_deliv = {win.proxy.index(i, 0).data(mw_mod.Qt.UserRole) for i in range(win.proxy.rowCount())}
+                assert vis_deliv == {"SPX_INIT_CUST"}
+            finally:
+                win.close()
+                win.db.close()
+        finally:
+            cfg.DB_PATH, cfg.SETTINGS_PATH = old_cfg_db, old_cfg_set
+            mw_mod.load_settings, mw_mod.save_settings = old_load, old_save
+
+
 if __name__ == "__main__":
     import gc
     from PySide6.QtWidgets import QApplication

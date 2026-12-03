@@ -261,6 +261,53 @@ class ShopeeClient:
         except TrackingError:
             return {}
 
+    def escrow_release_map(
+        self,
+        days: int = 30,
+        since_ts: int | None = None,
+        until_ts: int | None = None,
+    ) -> dict[str, str]:
+        """Fetch {order_sn: 'YYYY-MM-DD HH:MM'} of seller payout releases via payment.get_escrow_list."""
+        if not self.authorised():
+            return {}
+        now = int(time.time())
+        end = min(int(until_ts), now) if until_ts is not None else now
+        start = int(since_ts) if since_ts is not None else (end - max(1, int(days)) * 86400)
+        if start >= end:
+            start = max(0, end - 3600)
+        out: dict[str, str] = {}
+        win_from = start
+        while win_from < end:
+            win_to = min(win_from + 15 * 86400 - 1, end)
+            page_no = 1
+            while page_no <= 100:
+                try:
+                    resp = self.get(
+                        "/api/v2/payment/get_escrow_list",
+                        {
+                            "release_time_from": win_from,
+                            "release_time_to": win_to,
+                            "page_size": 100,
+                            "page_no": page_no,
+                        },
+                    )
+                except TrackingError:
+                    return out
+                items = resp.get("escrow_list") or []
+                for it in items:
+                    sn = str(it.get("order_sn") or "").strip().upper()
+                    try:
+                        rt = int(it.get("escrow_release_time") or 0)
+                    except (TypeError, ValueError):
+                        rt = 0
+                    if sn and rt > 0:
+                        out[sn] = datetime.fromtimestamp(rt).strftime("%Y-%m-%d %H:%M")
+                if not resp.get("more") or not items:
+                    break
+                page_no += 1
+            win_from = win_to + 1
+        return out
+
     def tracking_number(self, order_sn: str, package_number: str = "") -> str:
         p = {"order_sn": order_sn}
         if package_number:
@@ -307,8 +354,10 @@ class ShopeeClient:
         orders = self.order_details(sns)
 
         escrow_map: dict[str, dict] = {}
+        release_map: dict[str, str] = {}
         order_sns = [o["order_sn"] for o in orders if o.get("order_sn")]
         if order_sns and self.authorised():
+            release_map = self.escrow_release_map(days=max(days, 15), since_ts=since_ts, until_ts=until_ts)
             if progress:
                 progress(f"Mengambil rincian biaya {len(order_sns)} pesanan...")
             if len(order_sns) == 1:
@@ -325,8 +374,17 @@ class ShopeeClient:
                 c_ts = int(o.get("create_time") or 0)
             except (TypeError, ValueError):
                 c_ts = 0
+            try:
+                u_ts = int(o.get("update_time") or 0)
+            except (TypeError, ValueError):
+                u_ts = 0
             order_date = datetime.fromtimestamp(c_ts).strftime("%Y-%m-%d %H:%M") if c_ts > 0 else infer_date_from_order_sn(sn)
+            upd_str = datetime.fromtimestamp(u_ts).strftime("%Y-%m-%d %H:%M") if u_ts > 0 else ""
             ord_st = o.get("order_status", "")
+            esc_time = release_map.get(sn.upper(), "") or (upd_str if ord_st == "COMPLETED" else "")
+            status_time = esc_time or (
+                upd_str if ord_st in ("COMPLETED", "CANCELLED", "IN_CANCEL", "TO_RETURN") else ""
+            )
             cancel_by = o.get("cancel_by", "") or ""
             cancel_reason = o.get("buyer_cancel_reason") or o.get("cancel_reason") or ""
             pm = (o.get("payment_method") or "").strip()
@@ -433,6 +491,8 @@ class ShopeeClient:
                     "courier": detect_courier(resi, pkg.get("shipping_carrier") or carrier),
                     "order_sn": sn,
                     "order_date": order_date,
+                    "escrow_release_time": esc_time,
+                    "status_time": status_time,
                     "buyer_username": o.get("buyer_username", ""),
                     "recipient_name": rec_name,
                     "recipient_phone": rec_phone,

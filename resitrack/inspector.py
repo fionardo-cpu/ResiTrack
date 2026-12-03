@@ -38,6 +38,7 @@ from .models import (
     ST_UNKNOWN,
     effective_status,
     format_date_short,
+    format_datetime_short,
     format_idr,
     format_shopee_status,
     format_street_address,
@@ -95,6 +96,8 @@ class _TimelineRow(QWidget):
 
         t = get_tokens(is_dark)
         lbl_time = QLabel(time_str or "-")
+        lbl_time.setWordWrap(True)
+        lbl_time.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         lbl_time.setTextInteractionFlags(Qt.TextSelectableByMouse)
         lbl_time.setCursor(Qt.IBeamCursor)
         lbl_time.setStyleSheet(
@@ -105,6 +108,7 @@ class _TimelineRow(QWidget):
 
         lbl_desc = QLabel(desc or "-")
         lbl_desc.setWordWrap(True)
+        lbl_desc.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         lbl_desc.setTextInteractionFlags(Qt.TextSelectableByMouse)
         lbl_desc.setCursor(Qt.IBeamCursor)
         lbl_desc.setStyleSheet(
@@ -122,6 +126,7 @@ class _TimelineRow(QWidget):
             pin.setFixedSize(12, 12)
             lbl_loc = QLabel(loc)
             lbl_loc.setWordWrap(True)
+            lbl_loc.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             lbl_loc.setTextInteractionFlags(Qt.TextSelectableByMouse)
             lbl_loc.setCursor(Qt.IBeamCursor)
             lbl_loc.setStyleSheet(f"font-size: 11px; color: {t['text_muted']};")
@@ -212,8 +217,72 @@ class TimelineWidget(QWidget):
             self._lay.addWidget(row)
 
 
+class _FitWidthScrollArea(QScrollArea):
+    """ScrollArea that forces its child widget width to match viewport width cleanly."""
+
+    def _sync_child_width(self) -> None:
+        w = self.widget()
+        if w is not None:
+            vw = self.viewport().width()
+            if vw > 0:
+                w.setFixedWidth(vw)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._sync_child_width()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._sync_child_width()
+
+
+class _DupPeerCard(QFrame):
+    """Clickable word-wrapped duplicate peer card inside InspectorPanel."""
+
+    clicked = Signal()
+
+    def __init__(self, top_text: str, sub_text: str, is_dark: bool, accent_border: str, parent=None):
+        super().__init__(parent)
+        t = get_tokens(is_dark)
+        self.setObjectName("DupPeerCard")
+        self.setCursor(Qt.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+        self.setStyleSheet(
+            f"QFrame#DupPeerCard {{ background-color: {t['bg_surface']}; "
+            f"border: 1px solid {t['border_hairline']}; border-radius: 8px; }}"
+            f"QFrame#DupPeerCard:hover {{ border-color: {accent_border}; background-color: {t['bg_hover']}; }}"
+        )
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 7, 10, 7)
+        lay.setSpacing(2)
+
+        l1 = QLabel(top_text)
+        l1.setWordWrap(True)
+        l1.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        l1.setAttribute(Qt.WA_TransparentForMouseEvents)
+        l1.setStyleSheet(f"color: {t['text_primary']}; font-size: 11.5px; font-weight: 600;")
+
+        l2 = QLabel(sub_text)
+        l2.setWordWrap(True)
+        l2.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        l2.setAttribute(Qt.WA_TransparentForMouseEvents)
+        l2.setStyleSheet(f"color: {t['text_muted']}; font-size: 11px; font-weight: 500;")
+
+        lay.addWidget(l1)
+        lay.addWidget(l2)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+
 class InspectorPanel(QWidget):
     """Clean native detail inspector with Empty / Single Order / Multi-Select views."""
+
+    PANEL_WIDTH = 368
 
     refresh_requested = Signal(str)
     track_many_requested = Signal(list)
@@ -228,6 +297,7 @@ class InspectorPanel(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("InspectorRoot")
+        self.setFixedWidth(self.PANEL_WIDTH)
         self._is_dark = False
         self._current_rows: list[dict] = []
         self._dup_map: dict[str, list[dict]] = {}
@@ -357,17 +427,18 @@ class InspectorPanel(QWidget):
         v_page.addWidget(self._progress)
 
         # Scrollable Body
-        scroll = QScrollArea()
+        scroll = _FitWidthScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._scroll = scroll
 
         body = QWidget()
-        body.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.MinimumExpanding)
+        body.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.MinimumExpanding)
+        self._body = body
         b_lay = QVBoxLayout(body)
-        b_lay.setSizeConstraint(QLayout.SetMinAndMaxSize)
-        b_lay.setContentsMargins(22, 20, 22, 24)
-        b_lay.setSpacing(18)
+        b_lay.setContentsMargins(18, 16, 18, 22)
+        b_lay.setSpacing(16)
 
         # 1. Waybill Header Block
         w_block = QVBoxLayout()
@@ -392,8 +463,9 @@ class InspectorPanel(QWidget):
         self._lbl_resi = QLabel()
         self._lbl_resi.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self._lbl_resi.setCursor(Qt.IBeamCursor)
-        self._lbl_resi.setFont(QFont("Consolas", 12, QFont.Bold))
+        self._lbl_resi.setFont(QFont("Consolas", 11.5, QFont.Bold))
         self._lbl_resi.setWordWrap(True)
+        self._lbl_resi.setMaximumWidth(270)
         self._btn_copy_resi = QPushButton()
         self._btn_copy_resi.setObjectName("GhostIconBtn")
         self._btn_copy_resi.setCursor(Qt.PointingHandCursor)
@@ -406,6 +478,8 @@ class InspectorPanel(QWidget):
 
         self._lbl_checked = QLabel()
         self._lbl_checked.setObjectName("MutedText")
+        self._lbl_checked.setWordWrap(True)
+        self._lbl_checked.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         w_block.addWidget(self._lbl_checked)
         b_lay.addLayout(w_block)
 
@@ -413,19 +487,18 @@ class InspectorPanel(QWidget):
         self._callout = QFrame()
         self._callout.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
         c_lay = QHBoxLayout(self._callout)
-        c_lay.setSizeConstraint(QLayout.SetMinimumSize)
         c_lay.setContentsMargins(12, 11, 12, 12)
         c_lay.setSpacing(10)
         self._callout_icon = QLabel()
         self._callout_icon.setFixedSize(18, 18)
         c_text = QVBoxLayout()
-        c_text.setSizeConstraint(QLayout.SetMinimumSize)
         c_text.setSpacing(4)
         self._callout_title = QLabel()
         self._callout_title.setWordWrap(True)
+        self._callout_title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self._callout_desc = QLabel()
         self._callout_desc.setWordWrap(True)
-        self._callout_desc.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+        self._callout_desc.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         c_text.addWidget(self._callout_title)
         c_text.addWidget(self._callout_desc)
         c_lay.addWidget(self._callout_icon, 0, Qt.AlignTop)
@@ -451,11 +524,14 @@ class InspectorPanel(QWidget):
         b_info.setSpacing(1)
         self._lbl_buyer = QLabel()
         self._lbl_buyer.setWordWrap(True)
+        self._lbl_buyer.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self._lbl_buyer.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self._lbl_buyer.setCursor(Qt.IBeamCursor)
         self._lbl_buyer.setStyleSheet("font-size: 13.5px; font-weight: 600;")
         self._lbl_buyer_sub = QLabel("Pembeli Shopee")
         self._lbl_buyer_sub.setObjectName("MutedText")
+        self._lbl_buyer_sub.setWordWrap(True)
+        self._lbl_buyer_sub.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self._lbl_buyer_sub.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self._lbl_buyer_sub.setCursor(Qt.IBeamCursor)
         b_info.addWidget(self._lbl_buyer)
@@ -478,7 +554,7 @@ class InspectorPanel(QWidget):
 
         # Key-value order grid
         grid = QGridLayout()
-        grid.setHorizontalSpacing(14)
+        grid.setHorizontalSpacing(12)
         grid.setVerticalSpacing(7)
         grid.setColumnStretch(1, 1)
 
@@ -488,6 +564,7 @@ class InspectorPanel(QWidget):
             k_lbl.setAlignment(Qt.AlignLeft | Qt.AlignTop)
             v_lbl = QLabel("-")
             v_lbl.setWordWrap(True)
+            v_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             v_lbl.setAlignment(Qt.AlignLeft | Qt.AlignTop)
             if selectable:
                 v_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -503,6 +580,7 @@ class InspectorPanel(QWidget):
         sn_wrap.setSpacing(6)
         self._lbl_ordersn = QLabel("-")
         self._lbl_ordersn.setWordWrap(True)
+        self._lbl_ordersn.setMaximumWidth(175)
         self._lbl_ordersn.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self._lbl_ordersn.setCursor(Qt.IBeamCursor)
         self._lbl_ordersn.setFont(QFont("Consolas", 10))
@@ -519,13 +597,16 @@ class InspectorPanel(QWidget):
         grid.addLayout(sn_wrap, 0, 1)
 
         self._k_order_date, self._lbl_order_date = kv_row(1, "Tgl Pesanan")
-        _, self._lbl_shop_status = kv_row(2, "Status Shopee")
-        _, self._lbl_recipient = kv_row(3, "Penerima")
-        _, self._lbl_city = kv_row(4, "Tujuan")
-        self._k_address, self._lbl_address = kv_row(5, "Alamat")
-        _, self._lbl_product = kv_row(6, "Produk")
-        self._k_cancel, self._lbl_cancel = kv_row(7, "Alasan Batal")
-        self._k_note, self._lbl_note = kv_row(8, "Catatan")
+        self._k_escrow_date, self._lbl_escrow_date = kv_row(2, "Tgl Dana Cair")
+        self._k_escrow_date.hide()
+        self._lbl_escrow_date.hide()
+        _, self._lbl_shop_status = kv_row(3, "Status Shopee")
+        _, self._lbl_recipient = kv_row(4, "Penerima")
+        _, self._lbl_city = kv_row(5, "Tujuan")
+        self._k_address, self._lbl_address = kv_row(6, "Alamat")
+        _, self._lbl_product = kv_row(7, "Produk")
+        self._k_cancel, self._lbl_cancel = kv_row(8, "Alasan Batal")
+        self._k_note, self._lbl_note = kv_row(9, "Catatan")
 
         oc_lay.addLayout(grid)
         b_lay.addWidget(self._order_card)
@@ -553,6 +634,7 @@ class InspectorPanel(QWidget):
 
         self._lbl_pay_method_full = QLabel()
         self._lbl_pay_method_full.setWordWrap(True)
+        self._lbl_pay_method_full.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self._lbl_pay_method_full.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self._lbl_pay_method_full.setCursor(Qt.IBeamCursor)
         self._lbl_pay_method_full.setObjectName("MutedText")
@@ -572,6 +654,7 @@ class InspectorPanel(QWidget):
 
         self._lbl_pay_ship_note = QLabel()
         self._lbl_pay_ship_note.setWordWrap(True)
+        self._lbl_pay_ship_note.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self._lbl_pay_ship_note.setObjectName("MutedText")
         pc_lay.addWidget(self._lbl_pay_ship_note)
 
@@ -821,6 +904,10 @@ class InspectorPanel(QWidget):
         else:
             self._k_order_date.hide()
             self._lbl_order_date.hide()
+        esc_disp = format_datetime_short(str(r.get("escrow_release_time") or ""))
+        self._k_escrow_date.setVisible(bool(esc_disp))
+        self._lbl_escrow_date.setVisible(bool(esc_disp))
+        self._lbl_escrow_date.setText(esc_disp or "-")
         self._lbl_shop_status.setText(format_shopee_status(r) or "-")
         if rec_display:
             self._lbl_recipient.setText(rec_display)
@@ -1024,17 +1111,15 @@ class InspectorPanel(QWidget):
             _bg, _fg, _dot, short_st = status_style(p_st, self._is_dark)
             lc = row_lifecycle(p)
             lc_lbl = "Selesai" if lc == CAT_FINISHED else ("Lainnya" if lc == CAT_OTHER else "Berjalan")
-            btn = QPushButton(f"{buyer} · {p_resi}\n{short_st} · {lc_lbl}")
-            btn.setCursor(Qt.PointingHandCursor)
-            btn.setToolTip(f"Klik untuk melihat pesanan {p_resi}")
-            btn.setStyleSheet(
-                f"QPushButton {{ background-color: {t['bg_surface']}; color: {t['text_primary']}; "
-                f"border: 1px solid {t['border_hairline']}; border-radius: 8px; "
-                "padding: 7px 10px; text-align: left; font-size: 11.5px; font-weight: 500; }} "
-                f"QPushButton:hover {{ border-color: {d_fg}; background-color: {t['bg_hover']}; }}"
+            card = _DupPeerCard(
+                f"{buyer} · {p_resi}",
+                f"{short_st} · {lc_lbl}",
+                self._is_dark,
+                d_fg,
             )
-            btn.clicked.connect(lambda _c=False, target_resi=p_resi: self.select_resi_requested.emit(target_resi))
-            self._dup_list_lay.addWidget(btn)
+            card.setToolTip(f"Klik untuk melihat pesanan {p_resi}")
+            card.clicked.connect(lambda target_resi=p_resi: self.select_resi_requested.emit(target_resi))
+            self._dup_list_lay.addWidget(card)
 
     # ------------------------------------------------------------------ Helpers
     def _refresh_icons(self) -> None:

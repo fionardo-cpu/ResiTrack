@@ -1240,6 +1240,124 @@ def format_date_short(d: date) -> str:
     return f"{d.day:02d} {_MONTHS_ID[d.month]} {d.year}"
 
 
+def format_datetime_short(raw: str) -> str:
+    """Format 'YYYY-MM-DD[ HH:MM]' into Indonesian short display (e.g. '24 Nov 2026, 16:47')."""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    norm = parse_date_str(s) or s
+    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}:\d{2}))?", norm)
+    if not m:
+        return ""
+    try:
+        d = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return ""
+    base = format_date_short(d)
+    hhmm = m.group(4) or ""
+    return f"{base}, {hhmm}" if hhmm else base
+
+
+def date_filter_basis_label(status_filter: str) -> str:
+    """Return Indonesian label describing which timestamp column the date filter evaluates."""
+    st = (status_filter or "").strip()
+    if st == ST_COMPLETED:
+        return "Tanggal Dana Cair"
+    if st == ST_DELIVERED:
+        return "Tanggal Terkirim"
+    if st == ST_OUT:
+        return "Tanggal Pengantaran"
+    if st == ST_TRANSIT:
+        return "Tanggal Update Perjalanan"
+    if st in (ST_RTS_BALSIS, ST_RTS_REJECTED, ST_RTS_RETURN):
+        return "Tanggal Gagal / RTS"
+    if st in (ST_CANCELED_BUYER, ST_CANCELED_SYSTEM):
+        return "Tanggal Batal"
+    return "Tanggal Pesanan"
+
+
+def _row_events_list(row: dict) -> list[dict]:
+    raw_ev = row.get("events_json")
+    if isinstance(raw_ev, list):
+        return [e for e in raw_ev if isinstance(e, dict)]
+    if isinstance(raw_ev, str) and raw_ev.strip():
+        try:
+            parsed = json.loads(raw_ev)
+            if isinstance(parsed, list):
+                return [e for e in parsed if isinstance(e, dict)]
+        except Exception:
+            pass
+    return []
+
+
+def _newest_matching_event_ts(events: list[dict], pred) -> str:
+    hits: list[str] = []
+    for ev in events:
+        desc = str(ev.get("description") or "")
+        t_raw = str(ev.get("time") or "").strip()
+        if t_raw and pred(desc):
+            norm = parse_date_str(t_raw) or t_raw
+            if re.match(r"^\d{4}-\d{2}-\d{2}", norm):
+                hits.append(norm)
+    return max(hits) if hits else ""
+
+
+def row_status_event_timestamp(row: dict, status_filter: str = "") -> str:
+    """Return canonical timestamp string for date filtering based on the active sidebar status."""
+    if not isinstance(row, dict):
+        return ""
+    st = (status_filter or "").strip()
+    if not st:
+        return row_order_timestamp(row)
+
+    events = _row_events_list(row)
+    esc_t = str(row.get("escrow_release_time") or "").strip()
+    st_t = str(row.get("status_time") or "").strip()
+    last_t = str(row.get("last_event_time") or "").strip()
+
+    candidates: list[str] = []
+    if st == ST_COMPLETED:
+        deliv_ev = _newest_matching_event_ts(events, is_delivered_event)
+        candidates = [esc_t, st_t, deliv_ev, last_t]
+    elif st == ST_DELIVERED:
+        deliv_ev = _newest_matching_event_ts(events, is_delivered_event)
+        candidates = [deliv_ev, last_t]
+    elif st in (ST_RTS_BALSIS, ST_RTS_REJECTED, ST_RTS_RETURN):
+        rts_ev = _newest_matching_event_ts(events, is_rts_event)
+        candidates = [rts_ev, last_t, st_t]
+    elif st in (ST_CANCELED_BUYER, ST_CANCELED_SYSTEM):
+        candidates = [st_t, last_t]
+    elif st in (ST_OUT, ST_TRANSIT):
+        candidates = [last_t]
+
+    for raw in candidates:
+        if not raw:
+            continue
+        norm = parse_date_str(raw) or raw
+        m = re.match(r"^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}:\d{2}))?", norm)
+        if m:
+            try:
+                d = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+                hhmm = m.group(4) or ""
+                return f"{d.strftime('%Y-%m-%d')} {hhmm or '00:00'}"
+            except ValueError:
+                continue
+    return row_order_timestamp(row)
+
+
+def row_contextual_date(row: dict, status_filter: str = "") -> date | None:
+    """Return date object for filtering based on active sidebar status, falling back to order date."""
+    ts = row_status_event_timestamp(row, status_filter=status_filter)
+    if ts:
+        m = re.match(r"^(\d{4})-(\d{2})-(\d{2})", ts)
+        if m:
+            try:
+                return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            except ValueError:
+                pass
+    return row_order_date(row)
+
+
 def _resolve_order_datetime_parts(row: dict) -> tuple[date, str] | None:
     """Resolve canonical (order_date, 'HH:MM' or '') from order_date -> order_sn -> created_at -> last_event_time."""
     if not isinstance(row, dict):
@@ -1296,7 +1414,7 @@ def resolve_date_range(
     custom_to: date | None = None,
     today: date | None = None,
 ) -> tuple[date | None, date | None]:
-    """Resolve date filter preset ('today'|'yesterday'|'this_week'|'last_7d'|'this_month'|'last_month'|'custom') -> (start, end)."""
+    """Resolve date filter preset ('today'|'yesterday'|'this_week'|'last_7d'|'this_month'|'last_month'|'last_3m'|'custom') -> (start, end)."""
     ref = today or date.today()
     p = (preset or "").strip().lower()
     if not p or p == "all":
@@ -1315,6 +1433,8 @@ def resolve_date_range(
     if p == "last_month":
         last_prev = ref.replace(day=1) - timedelta(days=1)
         return (last_prev.replace(day=1), last_prev)
+    if p == "last_3m":
+        return (ref - timedelta(days=89), ref)
     if p == "custom":
         d1, d2 = custom_from, custom_to
         if d1 is not None and d2 is not None and d1 > d2:
