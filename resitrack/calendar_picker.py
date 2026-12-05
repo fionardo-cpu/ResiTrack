@@ -145,6 +145,11 @@ class _MonthGridWidget(QWidget):
         self.grid_left.emit()
         super().leaveEvent(event)
 
+    def hideEvent(self, event) -> None:
+        self.setCursor(Qt.ArrowCursor)
+        self.grid_left.emit()
+        super().hideEvent(event)
+
     def mouseReleaseEvent(self, event) -> None:
         if event.button() == Qt.LeftButton:
             d = self._date_at(event.position().toPoint())

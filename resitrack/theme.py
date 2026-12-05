@@ -1092,6 +1092,20 @@ def apply_spinbox_cursors(widget: QAbstractSpinBox) -> None:
                 apply_spinbox_cursors(sb)
 
 
+class _LineEditCursorFilter(QObject):
+    """Keep IBeamCursor on QLineEdit and PointingHandCursor on its clear button across repolishes."""
+
+    def eventFilter(self, watched, event):
+        if isinstance(watched, QLineEdit) and event.type() in (QEvent.ChildAdded, QEvent.Polish, QEvent.Show):
+            for tb in watched.findChildren(QToolButton):
+                act = tb.defaultAction()
+                if act is not None and act.objectName() == "_q_qlineeditclearaction":
+                    tb.setCursor(Qt.PointingHandCursor)
+                else:
+                    tb.setCursor(Qt.IBeamCursor)
+        return False
+
+
 def apply_line_edit_cursors(edit: QLineEdit) -> None:
     """Apply IBeamCursor to text area and PointingHandCursor to clear button."""
     edit.setCursor(Qt.IBeamCursor)
@@ -1101,6 +1115,10 @@ def apply_line_edit_cursors(edit: QLineEdit) -> None:
             tb.setCursor(Qt.PointingHandCursor)
         else:
             tb.setCursor(Qt.IBeamCursor)
+    if not hasattr(edit, "_le_cursor_filter"):
+        flt = _LineEditCursorFilter(edit)
+        edit._le_cursor_filter = flt  # type: ignore[attr-defined]
+        edit.installEventFilter(flt)
 
 
 def apply_combo_cursors(combo: QComboBox) -> None:

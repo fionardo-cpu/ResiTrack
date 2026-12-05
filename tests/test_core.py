@@ -4425,6 +4425,92 @@ def test_sidebar_from_shopee_spam_filters_and_faq_dialog():
         faq.close()
 
 
+def test_cursor_persistence_wheel_leave_hide_and_theme_switch():
+    import tempfile
+    from datetime import date
+    from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+    from PySide6.QtWidgets import QApplication, QToolButton
+    import resitrack.config as cfg
+    import resitrack.main_window as mw_mod
+    from resitrack.calendar_picker import DualCalendarRangeWidget
+    from resitrack.models import ST_DELIVERED
+
+    app = QApplication.instance() or QApplication([])
+
+    # 1. _MonthGridWidget resets cursor on hideEvent
+    cal = DualCalendarRangeWidget()
+    cal.show()
+    app.processEvents()
+    try:
+        grid0 = cal._grid_left
+        grid0.setCursor(Qt.PointingHandCursor)
+        assert grid0.cursor().shape() == Qt.PointingHandCursor
+        cal.hide()
+        app.processEvents()
+        assert grid0.cursor().shape() == Qt.ArrowCursor
+    finally:
+        cal.close()
+
+    # 2. HoverTableView viewport leave & theme switch preserve cursor rules
+    with tempfile.TemporaryDirectory() as td:
+        old_cfg_db, old_cfg_set = cfg.DB_PATH, cfg.SETTINGS_PATH
+        old_load, old_save = mw_mod.load_settings, mw_mod.save_settings
+        cfg.DB_PATH = mw_mod.Path(td) / "rt.db"
+        cfg.SETTINGS_PATH = mw_mod.Path(td) / "settings.json"
+        mw_mod.load_settings = lambda: {"theme": "dark"}
+        mw_mod.save_settings = lambda s: None
+        try:
+            win = mw_mod.MainWindow(auto_sync=False)
+            win.show()
+            try:
+                win.db.upsert({
+                    "resi": "SPX_CUR_1",
+                    "order_sn": "ORD_CUR_1",
+                    "courier": "SPX",
+                    "buyer_username": "buyer_cur",
+                    "recipient_name": "Budi Santoso",
+                    "recipient_phone": "08123456789",
+                    "status": ST_DELIVERED,
+                })
+                win.reload()
+                app.processEvents()
+
+                idx0 = win.proxy.index(0, mw_mod.COL["buyer"])
+                vr0 = win.table.visualRect(idx0)
+                pt_text = vr0.topLeft() + QPoint(24, 18)
+                app.sendEvent(win.table.viewport(), QMouseEvent(
+                    QMouseEvent.Type.MouseMove, QPointF(pt_text), QPointF(pt_text),
+                    Qt.NoButton, Qt.NoButton, Qt.NoModifier,
+                ))
+                assert win.table.viewport().cursor().shape() == Qt.PointingHandCursor
+                assert win.table.hovered_row == 0
+
+                # Leaving viewport (e.g. onto header/scrollbar) resets hover & cursor
+                app.sendEvent(win.table.viewport(), QEvent(QEvent.Type.Leave))
+                assert win.table.viewport().cursor().shape() == Qt.ArrowCursor
+                assert win.table.hovered_row == -1
+
+                # Theme switch preserves IBeam on search, PointingHand on clear btn & nav buttons
+                win.search.setText("SPX")
+                win.apply_theme("light")
+                app.processEvents()
+                assert win.search.cursor().shape() == Qt.IBeamCursor
+                clr_tbs = [
+                    tb for tb in win.search.findChildren(QToolButton)
+                    if tb.defaultAction() and tb.defaultAction().objectName() == "_q_qlineeditclearaction"
+                ]
+                assert clr_tbs and clr_tbs[0].cursor().shape() == Qt.PointingHandCursor
+                assert win.btn_settings.cursor().shape() == Qt.PointingHandCursor
+                assert win.btn_faq.cursor().shape() == Qt.PointingHandCursor
+            finally:
+                win.close()
+                win.db.close()
+        finally:
+            cfg.DB_PATH, cfg.SETTINGS_PATH = old_cfg_db, old_cfg_set
+            mw_mod.load_settings, mw_mod.save_settings = old_load, old_save
+
+
 if __name__ == "__main__":
     import gc
     from PySide6.QtWidgets import QApplication

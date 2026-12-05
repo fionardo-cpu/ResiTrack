@@ -9,6 +9,7 @@ from pathlib import Path
 
 from PySide6.QtCore import (
     QDate,
+    QEvent,
     QItemSelection,
     QItemSelectionModel,
     QPoint,
@@ -785,6 +786,17 @@ class HoverTableView(QTableView):
         self.copied_resi = ""
         self.duplicate_view_mode = False
         self.setMouseTracking(True)
+        if self.viewport() is not None:
+            self.viewport().setMouseTracking(True)
+            self.viewport().installEventFilter(self)
+
+    def setModel(self, model):
+        super().setModel(model)
+        if model is not None:
+            sync = lambda *_a: QTimer.singleShot(0, self._sync_hover_at_cursor)
+            model.modelReset.connect(sync)
+            model.layoutChanged.connect(sync)
+            model.rowsRemoved.connect(sync)
 
     def _hit_detail_element(self, pos) -> tuple[int, object]:
         idx = self.indexAt(pos)
@@ -862,8 +874,23 @@ class HoverTableView(QTableView):
 
         QTimer.singleShot(1200, _clear)
 
-    def mouseMoveEvent(self, event):
-        pos = event.position().toPoint()
+    def _reset_hover(self) -> None:
+        changed = (
+            (self.hovered_row != -1)
+            or (self.hovered_copy_row != -1)
+            or (self.hovered_dup_row != -1)
+            or (self.hovered_note_row != -1)
+        )
+        self.hovered_row = -1
+        self.hovered_copy_row = -1
+        self.hovered_dup_row = -1
+        self.hovered_note_row = -1
+        if self.viewport() is not None and self.viewport().cursor().shape() != Qt.ArrowCursor:
+            self.viewport().setCursor(Qt.ArrowCursor)
+        if changed and self.viewport() is not None:
+            self.viewport().update()
+
+    def _sync_hover_at_pos(self, pos: QPoint) -> None:
         idx = self.indexAt(pos)
         new_row = idx.row() if idx.isValid() else -1
         copy_row, _resi = self._hit_copy_resi(pos)
@@ -887,19 +914,44 @@ class HoverTableView(QTableView):
         over_clickable = (
             copy_row != -1 or dup_row != -1 or note_row != -1 or detail_row != -1
         )
-        self.viewport().setCursor(
-            Qt.PointingHandCursor if over_clickable else Qt.ArrowCursor
-        )
-        if changed:
+        want_cursor = Qt.PointingHandCursor if over_clickable else Qt.ArrowCursor
+        if self.viewport() is not None and self.viewport().cursor().shape() != want_cursor:
+            self.viewport().setCursor(want_cursor)
+        if changed and self.viewport() is not None:
             self.viewport().update()
+
+    def _sync_hover_at_cursor(self) -> None:
+        vp = self.viewport()
+        if (
+            vp is None
+            or not self.isVisible()
+            or QApplication.activeModalWidget() is not None
+            or QApplication.activePopupWidget() is not None
+        ):
+            self._reset_hover()
+            return
+        pos = vp.mapFromGlobal(QCursor.pos())
+        if vp.rect().contains(pos):
+            self._sync_hover_at_pos(pos)
+        else:
+            self._reset_hover()
+
+    def mouseMoveEvent(self, event):
+        self._sync_hover_at_pos(event.position().toPoint())
         super().mouseMoveEvent(event)
+
+    def wheelEvent(self, event):
+        super().wheelEvent(event)
+        self._sync_hover_at_cursor()
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
             pos = event.position().toPoint()
             note_row, note_resi = self._hit_note_edit(pos)
             if note_row != -1 and note_resi:
+                self._reset_hover()
                 self.edit_note_requested.emit(note_resi)
+                QTimer.singleShot(0, self._sync_hover_at_cursor)
                 event.accept()
                 return
             copy_row, resi = self._hit_copy_resi(pos)
@@ -909,9 +961,11 @@ class HoverTableView(QTableView):
                 return
             dup_row, dup_resi, dup_rect = self._hit_dup_badge(pos)
             if dup_row != -1 and dup_resi:
+                self._reset_hover()
                 self.duplicate_badge_clicked.emit(
                     dup_resi, self.viewport().mapToGlobal(dup_rect.bottomLeft())
                 )
+                QTimer.singleShot(0, self._sync_hover_at_cursor)
                 event.accept()
                 return
             detail_row, detail_idx = self._hit_detail_element(pos)
@@ -921,20 +975,13 @@ class HoverTableView(QTableView):
             return
         super().mousePressEvent(event)
 
+    def eventFilter(self, watched, event):
+        if watched is self.viewport() and event.type() in (QEvent.Leave, QEvent.HoverLeave):
+            self._reset_hover()
+        return super().eventFilter(watched, event)
+
     def leaveEvent(self, event):
-        changed = (
-            (self.hovered_row != -1)
-            or (self.hovered_copy_row != -1)
-            or (self.hovered_dup_row != -1)
-            or (self.hovered_note_row != -1)
-        )
-        self.hovered_row = -1
-        self.hovered_copy_row = -1
-        self.hovered_dup_row = -1
-        self.hovered_note_row = -1
-        self.viewport().setCursor(Qt.ArrowCursor)
-        if changed:
-            self.viewport().update()
+        self._reset_hover()
         super().leaveEvent(event)
 
 
@@ -2032,6 +2079,10 @@ class MainWindow(QMainWindow):
         for dlg in self._delegates:
             dlg.is_dark = is_dark
         self.table.viewport().update()
+        apply_ui_cursors(self)
+        if hasattr(self, "_filter_popover"):
+            apply_ui_cursors(self._filter_popover)
+        QTimer.singleShot(0, self.table._sync_hover_at_cursor)
 
         # Inspector
         self.inspector.set_theme(is_dark)
